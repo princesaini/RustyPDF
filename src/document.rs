@@ -1,0 +1,648 @@
+use crate::pdfium::{
+    FS_RECTF, FS_SIZEF, FPDF_ANNOT, FPDF_BITMAP_BGRX, FPDF_BOOKMARK, FPDF_DOCUMENT,
+    FPDF_LCD_TEXT, FPDF_LINK, FPDF_PAGE, FPDF_TEXTPAGE, PDFACTION_GOTO, PDFACTION_URI,
+    PdfiumApi,
+};
+use crate::theme::invert_bgrx_soft;
+use std::collections::VecDeque;
+use std::ffi::{c_double, c_int, c_ulong, CString};
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+/// A PDF rectangle in page-space coordinates (PDF points, origin bottom-left).
+#[derive(Clone, Copy, Debug)]
+pub struct PdfRect {
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+    pub top: f64,
+}
+
+impl PdfRect {
+    /// Convert this PDF-space rect into normalized (0..1) top-left-origin coords
+    /// accounting for page rotation (0, 1=90°CW, 2=180°, 3=270°CW).
+    pub fn to_norm(self, page_w: f32, page_h: f32, rotate: i32) -> (f32, f32, f32, f32) {
+        let pw = page_w.max(1.0) as f64;
+        let ph = page_h.max(1.0) as f64;
+        let nx0 = (self.left / pw) as f32;
+        let nx1 = (self.right / pw) as f32;
+        let ny0 = (1.0 - self.top / ph) as f32;
+        let ny1 = (1.0 - self.bottom / ph) as f32;
+
+        let (x0, y0, x1, y1) = match rotate & 3 {
+            1 => (1.0 - ny1, nx0, 1.0 - ny0, nx1),
+            2 => (1.0 - nx1, 1.0 - ny1, 1.0 - nx0, 1.0 - ny0),
+            3 => (ny0, 1.0 - nx1, ny1, 1.0 - nx0),
+            _ => (nx0, ny0, nx1, ny1),
+        };
+        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Bookmark {
+    pub title: String,
+    pub page_index: Option<usize>,
+    pub depth: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum LinkTarget {
+    Page(usize),
+    Uri(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct PageLink {
+    pub rect: PdfRect,
+    pub target: LinkTarget,
+}
+
+#[derive(Clone, Debug)]
+pub struct DocProperties {
+    pub title: String,
+    pub author: String,
+    pub subject: String,
+    pub creator: String,
+    pub page_count: usize,
+    pub page_size: (f32, f32),
+    pub file_bytes: u64,
+    pub path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchMatch {
+    pub page: usize,
+    pub rects: Vec<PdfRect>,
+}
+
+/// Tiny LRU cache for open FPDF_PAGE / FPDF_TEXTPAGE handles (keeps RAM minimal).
+const MAX_TEXT_CACHE: usize = 2;
+const MAX_LINK_CACHE: usize = 4;
+
+struct CachedTextPage {
+    page_index: usize,
+    page: FPDF_PAGE,
+    text_page: FPDF_TEXTPAGE,
+    char_count: i32,
+}
+
+struct CachedLinks {
+    page_index: usize,
+    links: Vec<PageLink>,
+}
+
+pub struct Document {
+    api: &'static PdfiumApi,
+    handle: FPDF_DOCUMENT,
+    /// Only populated if we had to fall back to `FPDF_LoadMemDocument` (e.g. non-ASCII path).
+    _backing_bytes: Option<Vec<u8>>,
+    pub path: PathBuf,
+    pub title: String,
+    pub page_sizes: Vec<(f32, f32)>,
+    pub bookmarks: Vec<Bookmark>,
+    text_cache: VecDeque<CachedTextPage>,
+    link_cache: VecDeque<CachedLinks>,
+}
+
+impl Document {
+    pub fn open(path: &Path, password: Option<&str>) -> Result<Self, c_ulong> {
+        let api = PdfiumApi::global().map_err(|_| 1 as c_ulong)?;
+        let (handle, backing) = api.load_file(path, password)?;
+
+        let count = unsafe { (api.get_page_count)(handle) }.max(0) as usize;
+        let mut page_sizes = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut sz = FS_SIZEF::default();
+            let ok = unsafe { (api.get_page_size_by_index_f)(handle, i as c_int, &mut sz) };
+            if ok != 0 && sz.width > 1.0 && sz.height > 1.0 {
+                page_sizes.push((sz.width, sz.height));
+            } else {
+                // Standard US Letter fallback if a page header is malformed.
+                page_sizes.push((612.0, 792.0));
+            }
+        }
+
+        let title = Self::read_title(api, handle, path);
+        let bookmarks = Self::read_bookmarks(api, handle);
+
+        Ok(Self {
+            api,
+            handle,
+            _backing_bytes: backing,
+            path: path.to_path_buf(),
+            title,
+            page_sizes,
+            bookmarks,
+            text_cache: VecDeque::with_capacity(MAX_TEXT_CACHE),
+            link_cache: VecDeque::with_capacity(MAX_LINK_CACHE),
+        })
+    }
+
+    fn read_meta(api: &'static PdfiumApi, doc: FPDF_DOCUMENT, key: &str) -> String {
+        let Ok(tag) = CString::new(key) else {
+            return String::new();
+        };
+        PdfiumApi::read_utf16_string(|buf, len| unsafe {
+            (api.get_meta_text)(doc, tag.as_ptr(), buf, len)
+        })
+        .trim()
+        .to_string()
+    }
+
+    fn read_title(api: &'static PdfiumApi, doc: FPDF_DOCUMENT, path: &Path) -> String {
+        let meta = Self::read_meta(api, doc, "Title");
+        if !meta.is_empty() {
+            return meta;
+        }
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string())
+    }
+
+    pub fn properties(&self, current_page: usize) -> DocProperties {
+        let page_size = self
+            .page_sizes
+            .get(current_page)
+            .copied()
+            .or_else(|| self.page_sizes.first().copied())
+            .unwrap_or((612.0, 792.0));
+        let file_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        DocProperties {
+            title: Self::read_meta(self.api, self.handle, "Title"),
+            author: Self::read_meta(self.api, self.handle, "Author"),
+            subject: Self::read_meta(self.api, self.handle, "Subject"),
+            creator: Self::read_meta(self.api, self.handle, "Creator"),
+            page_count: self.page_count(),
+            page_size,
+            file_bytes,
+            path: self.path.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// Return total character count on `page_index` (for Ctrl+A Select All).
+    pub fn char_count(&mut self, page_index: usize) -> i32 {
+        self.ensure_text_page(page_index)
+            .map_or(0, |e| e.char_count)
+    }
+
+    fn read_bookmarks(api: &'static PdfiumApi, doc: FPDF_DOCUMENT) -> Vec<Bookmark> {
+        fn walk(
+            api: &'static PdfiumApi,
+            doc: FPDF_DOCUMENT,
+            parent: FPDF_BOOKMARK,
+            depth: usize,
+            out: &mut Vec<Bookmark>,
+            budget: &mut usize,
+        ) {
+            if depth > 12 || *budget == 0 {
+                return;
+            }
+            let mut bm = unsafe { (api.bookmark_get_first_child)(doc, parent) };
+            while !bm.is_null() && *budget > 0 {
+                *budget -= 1;
+                let title = PdfiumApi::read_utf16_string(|buf, len| unsafe {
+                    (api.bookmark_get_title)(bm, buf, len)
+                });
+                let mut page_index = None;
+                let dest = unsafe { (api.bookmark_get_dest)(doc, bm) };
+                if !dest.is_null() {
+                    let idx = unsafe { (api.dest_get_dest_page_index)(doc, dest) };
+                    if idx >= 0 {
+                        page_index = Some(idx as usize);
+                    }
+                } else {
+                    let action = unsafe { (api.bookmark_get_action)(bm) };
+                    if !action.is_null()
+                        && unsafe { (api.action_get_type)(action) } == PDFACTION_GOTO
+                    {
+                        let adest = unsafe { (api.action_get_dest)(doc, action) };
+                        if !adest.is_null() {
+                            let idx = unsafe { (api.dest_get_dest_page_index)(doc, adest) };
+                            if idx >= 0 {
+                                page_index = Some(idx as usize);
+                            }
+                        }
+                    }
+                }
+
+                out.push(Bookmark {
+                    title: if title.is_empty() {
+                        "(Untitled)".to_string()
+                    } else {
+                        title
+                    },
+                    page_index,
+                    depth,
+                });
+                walk(api, doc, bm, depth + 1, out, budget);
+                bm = unsafe { (api.bookmark_get_next_sibling)(doc, bm) };
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut budget = 2000usize;
+        walk(api, doc, ptr::null_mut(), 0, &mut out, &mut budget);
+        out
+    }
+
+    #[inline]
+    pub fn page_count(&self) -> usize {
+        self.page_sizes.len()
+    }
+
+    #[inline]
+    pub fn rotated_page_size(&self, index: usize, rotate: i32) -> (f32, f32) {
+        let (w, h) = self.page_sizes.get(index).copied().unwrap_or((612.0, 792.0));
+        if (rotate & 1) != 0 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    pub fn raw_handle(&self) -> FPDF_DOCUMENT {
+        self.handle
+    }
+
+    pub fn api(&self) -> &'static PdfiumApi {
+        self.api
+    }
+
+    /// Render a single page into a freshly allocated BGRx pixel buffer (`width * height * 4`).
+    pub fn render_page_bgrx(
+        &self,
+        page_index: usize,
+        width: u32,
+        height: u32,
+        rotate: i32,
+        dark_mode: bool,
+    ) -> Option<Vec<u8>> {
+        if page_index >= self.page_count() || width == 0 || height == 0 {
+            return None;
+        }
+        let w = c_int::try_from(width).ok()?;
+        let h = c_int::try_from(height).ok()?;
+        let stride = (width as usize).checked_mul(4)?;
+        let stride_i32 = c_int::try_from(stride).ok()?;
+        let byte_len = stride.checked_mul(height as usize)?;
+        let mut pixels = vec![0xFFu8; byte_len];
+
+        let page = unsafe { (self.api.load_page)(self.handle, page_index as c_int) };
+        if page.is_null() {
+            return None;
+        }
+
+        let bmp = unsafe {
+            (self.api.bitmap_create_ex)(
+                w,
+                h,
+                FPDF_BITMAP_BGRX,
+                pixels.as_mut_ptr() as *mut _,
+                stride_i32,
+            )
+        };
+        if !bmp.is_null() {
+            unsafe {
+                (self.api.bitmap_fill_rect)(bmp, 0, 0, w, h, 0xFFFFFFFF);
+                (self.api.render_page_bitmap)(
+                    bmp,
+                    page,
+                    0,
+                    0,
+                    w,
+                    h,
+                    rotate & 3,
+                    FPDF_ANNOT | FPDF_LCD_TEXT,
+                );
+                (self.api.bitmap_destroy)(bmp);
+            }
+        }
+        unsafe { (self.api.close_page)(page) };
+
+        if dark_mode {
+            invert_bgrx_soft(&mut pixels);
+        }
+        Some(pixels)
+    }
+
+    fn ensure_text_page(&mut self, page_index: usize) -> Option<&CachedTextPage> {
+        if let Some(pos) = self
+            .text_cache
+            .iter()
+            .position(|entry| entry.page_index == page_index)
+        {
+            if let Some(entry) = self.text_cache.remove(pos) {
+                self.text_cache.push_front(entry);
+            }
+            return self.text_cache.front();
+        }
+        if page_index >= self.page_count() {
+            return None;
+        }
+
+        let page = unsafe { (self.api.load_page)(self.handle, page_index as c_int) };
+        if page.is_null() {
+            return None;
+        }
+        let text_page = unsafe { (self.api.text_load_page)(page) };
+        if text_page.is_null() {
+            unsafe { (self.api.close_page)(page) };
+            return None;
+        }
+        let char_count = unsafe { (self.api.text_count_chars)(text_page) }.max(0);
+
+        while self.text_cache.len() >= MAX_TEXT_CACHE {
+            if let Some(old) = self.text_cache.pop_back() {
+                unsafe {
+                    (self.api.text_close_page)(old.text_page);
+                    (self.api.close_page)(old.page);
+                }
+            }
+        }
+        self.text_cache.push_front(CachedTextPage {
+            page_index,
+            page,
+            text_page,
+            char_count,
+        });
+        self.text_cache.front()
+    }
+
+    /// Hit-test a normalized (0..1) top-left-origin point on `page_index` to a character index.
+    pub fn char_index_at_norm(
+        &mut self,
+        page_index: usize,
+        nx: f32,
+        ny: f32,
+        rotate: i32,
+        tolerance_pts: f64,
+    ) -> Option<i32> {
+        let (pw, ph) = self.page_sizes.get(page_index).copied()?;
+        let (px, py) = norm_to_pdf(nx, ny, pw, ph, rotate);
+        let api = self.api;
+        let entry = self.ensure_text_page(page_index)?;
+        let idx = unsafe {
+            (api.text_get_char_index_at_pos)(
+                entry.text_page,
+                px,
+                py,
+                tolerance_pts,
+                tolerance_pts,
+            )
+        };
+        if idx >= 0 {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Extract selected text from character index `start`..=`end`.
+    pub fn extract_text(&mut self, page_index: usize, start: i32, end: i32) -> String {
+        let api = self.api;
+        let entry = match self.ensure_text_page(page_index) {
+            Some(e) => e,
+            None => return String::new(),
+        };
+        let lo = start.min(end).max(0);
+        let hi = start.max(end).min(entry.char_count - 1);
+        if hi < lo {
+            return String::new();
+        }
+        let count = hi - lo + 1;
+        let mut buf = vec![0u16; count as usize + 1];
+        let written = unsafe { (api.text_get_text)(entry.text_page, lo, count, buf.as_mut_ptr()) };
+        if written <= 1 {
+            return String::new();
+        }
+        let slice = &buf[..(written as usize).saturating_sub(1)];
+        String::from_utf16_lossy(slice)
+    }
+
+    /// Expand a character index to its surrounding word range (for double-click selection).
+    pub fn word_bounds(&mut self, page_index: usize, char_idx: i32) -> Option<(i32, i32)> {
+        let api = self.api;
+        let entry = self.ensure_text_page(page_index)?;
+        if char_idx < 0 || char_idx >= entry.char_count {
+            return None;
+        }
+        let n = entry.char_count;
+        let mut buf = vec![0u16; n as usize + 1];
+        let written = unsafe { (api.text_get_text)(entry.text_page, 0, n, buf.as_mut_ptr()) };
+        if written <= 1 {
+            return None;
+        }
+        let chars = &buf[..(written as usize).saturating_sub(1)];
+        let is_word = |u: u16| -> bool {
+            char::from_u32(u as u32)
+                .map(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                .unwrap_or(false)
+        };
+        let i = (char_idx as usize).min(chars.len().saturating_sub(1));
+        if !is_word(chars[i]) {
+            return Some((i as i32, i as i32));
+        }
+        let mut lo = i;
+        while lo > 0 && is_word(chars[lo - 1]) {
+            lo -= 1;
+        }
+        let mut hi = i;
+        while hi + 1 < chars.len() && is_word(chars[hi + 1]) {
+            hi += 1;
+        }
+        Some((lo as i32, hi as i32))
+    }
+
+    /// Get PDF-space bounding rectangles for selected characters `start`..=`end`.
+    pub fn selection_rects(&mut self, page_index: usize, start: i32, end: i32) -> Vec<PdfRect> {
+        let api = self.api;
+        let entry = match self.ensure_text_page(page_index) {
+            Some(e) => e,
+            None => return Vec::new(),
+        };
+        let lo = start.min(end).max(0);
+        let hi = start.max(end).min(entry.char_count - 1);
+        if hi < lo {
+            return Vec::new();
+        }
+        let tp = entry.text_page;
+        let n = unsafe { (api.text_count_rects)(tp, lo, hi - lo + 1) }.max(0);
+        let mut rects = Vec::with_capacity(n as usize);
+        for r in 0..n {
+            let (mut l, mut t, mut ri, mut b) = (0.0 as c_double, 0.0, 0.0, 0.0);
+            if unsafe { (api.text_get_rect)(tp, r, &mut l, &mut t, &mut ri, &mut b) } != 0 {
+                rects.push(PdfRect {
+                    left: l,
+                    bottom: b,
+                    right: ri,
+                    top: t,
+                });
+            }
+        }
+        rects
+    }
+
+    /// Search a single page for `query_utf16` (null-terminated) and return match rects.
+    pub fn search_page(
+        &mut self,
+        page_index: usize,
+        query_utf16: &[u16],
+        out: &mut Vec<SearchMatch>,
+    ) {
+        if query_utf16.len() <= 1 || page_index >= self.page_count() {
+            return;
+        }
+        let api = self.api;
+        let page = unsafe { (api.load_page)(self.handle, page_index as c_int) };
+        if page.is_null() {
+            return;
+        }
+        let tp = unsafe { (api.text_load_page)(page) };
+        if !tp.is_null() {
+            let sch = unsafe { (api.text_find_start)(tp, query_utf16.as_ptr(), 0, 0) };
+            if !sch.is_null() {
+                while unsafe { (api.text_find_next)(sch) } != 0 {
+                    let idx = unsafe { (api.text_get_sch_result_index)(sch) };
+                    let count = unsafe { (api.text_get_sch_count)(sch) };
+                    if count > 0 {
+                        let rc = unsafe { (api.text_count_rects)(tp, idx, count) }.max(0);
+                        let mut rects = Vec::with_capacity(rc as usize);
+                        for r in 0..rc {
+                            let (mut l, mut t, mut ri, mut b) = (0.0, 0.0, 0.0, 0.0);
+                            if unsafe { (api.text_get_rect)(tp, r, &mut l, &mut t, &mut ri, &mut b) }
+                                != 0
+                            {
+                                rects.push(PdfRect {
+                                    left: l,
+                                    bottom: b,
+                                    right: ri,
+                                    top: t,
+                                });
+                            }
+                        }
+                        if !rects.is_empty() {
+                            out.push(SearchMatch {
+                                page: page_index,
+                                rects,
+                            });
+                        }
+                    }
+                }
+                unsafe { (api.text_find_close)(sch) };
+            }
+            unsafe { (api.text_close_page)(tp) };
+        }
+        unsafe { (api.close_page)(page) };
+    }
+
+    /// Return cached clickable links on `page_index`.
+    pub fn page_links(&mut self, page_index: usize) -> &[PageLink] {
+        if let Some(pos) = self
+            .link_cache
+            .iter()
+            .position(|c| c.page_index == page_index)
+        {
+            if let Some(entry) = self.link_cache.remove(pos) {
+                self.link_cache.push_front(entry);
+            }
+            return &self.link_cache.front().unwrap().links;
+        }
+
+        let mut links = Vec::new();
+        if page_index < self.page_count() {
+            let api = self.api;
+            let page = unsafe { (api.load_page)(self.handle, page_index as c_int) };
+            if !page.is_null() {
+                let mut pos: c_int = 0;
+                let mut link: FPDF_LINK = ptr::null_mut();
+                while unsafe { (api.link_enumerate)(page, &mut pos, &mut link) } != 0 {
+                    let mut fs = FS_RECTF::default();
+                    if unsafe { (api.link_get_annot_rect)(link, &mut fs) } == 0 {
+                        continue;
+                    }
+                    let target = Self::resolve_link_target(api, self.handle, link);
+                    if let Some(target) = target {
+                        links.push(PageLink {
+                            rect: PdfRect {
+                                left: fs.left as f64,
+                                bottom: fs.bottom.min(fs.top) as f64,
+                                right: fs.right as f64,
+                                top: fs.top.max(fs.bottom) as f64,
+                            },
+                            target,
+                        });
+                    }
+                }
+                unsafe { (api.close_page)(page) };
+            }
+        }
+
+        while self.link_cache.len() >= MAX_LINK_CACHE {
+            self.link_cache.pop_back();
+        }
+        self.link_cache.push_front(CachedLinks { page_index, links });
+        &self.link_cache.front().unwrap().links
+    }
+
+    fn resolve_link_target(
+        api: &'static PdfiumApi,
+        doc: FPDF_DOCUMENT,
+        link: FPDF_LINK,
+    ) -> Option<LinkTarget> {
+        let dest = unsafe { (api.link_get_dest)(doc, link) };
+        if !dest.is_null() {
+            let idx = unsafe { (api.dest_get_dest_page_index)(doc, dest) };
+            if idx >= 0 {
+                return Some(LinkTarget::Page(idx as usize));
+            }
+        }
+        let action = unsafe { (api.link_get_action)(link) };
+        if !action.is_null() {
+            let ty = unsafe { (api.action_get_type)(action) };
+            if ty == PDFACTION_GOTO {
+                let adest = unsafe { (api.action_get_dest)(doc, action) };
+                if !adest.is_null() {
+                    let idx = unsafe { (api.dest_get_dest_page_index)(doc, adest) };
+                    if idx >= 0 {
+                        return Some(LinkTarget::Page(idx as usize));
+                    }
+                }
+            } else if ty == PDFACTION_URI {
+                let uri = api.read_uri_string(doc, action);
+                if !uri.is_empty() {
+                    return Some(LinkTarget::Uri(uri));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        for entry in self.text_cache.drain(..) {
+            unsafe {
+                (self.api.text_close_page)(entry.text_page);
+                (self.api.close_page)(entry.page);
+            }
+        }
+        if !self.handle.is_null() {
+            unsafe { (self.api.close_document)(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+fn norm_to_pdf(nx: f32, ny: f32, page_w: f32, page_h: f32, rotate: i32) -> (f64, f64) {
+    let (ux, uy) = match rotate & 3 {
+        1 => (ny, 1.0 - nx),
+        2 => (1.0 - nx, 1.0 - ny),
+        3 => (1.0 - ny, nx),
+        _ => (nx, ny),
+    };
+    (
+        (ux * page_w) as f64,
+        ((1.0 - uy) * page_h) as f64,
+    )
+}

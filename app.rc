@@ -1,0 +1,25 @@
+1 ICON "assets\\rustypdf.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x00040004
+FILETYPE 0x00000001
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "RustyPDF - Fast, lightweight PDF reader"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "InternalName", "RustyPDF"
+      VALUE "OriginalFilename", "RustyPDF.exe"
+      VALUE "ProductName", "RustyPDF"
+      VALUE "ProductVersion", "0.1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

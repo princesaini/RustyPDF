@@ -1,0 +1,3203 @@
+use crate::cache::{PageBitmapCache, PageCacheKey, CACHE_BUDGET_BYTES};
+use crate::config::AppConfig;
+use crate::dialog::to_wide;
+use crate::document::{Document, LinkTarget, SearchMatch};
+use crate::menu::{
+    draw_menu_bar, draw_menu_item, hit_test_menu_bar, measure_menu_item, MenuState, IDM_ABOUT,
+    IDM_ACTUAL_SIZE, IDM_CLOSE, IDM_COPY, IDM_DARK_MODE, IDM_EXIT, IDM_FIND, IDM_FIND_NEXT,
+    IDM_FIND_PREV, IDM_FIRST_PAGE, IDM_FIT_PAGE, IDM_FIT_WIDTH, IDM_FULLSCREEN, IDM_LAST_PAGE,
+    IDM_NEXT_PAGE, IDM_OPEN, IDM_PREV_PAGE, IDM_PRINT, IDM_PROPERTIES, IDM_RECENT_BASE,
+    IDM_RECENT_CLEAR, IDM_RECENT_END, IDM_RELOAD, IDM_ROTATE_CCW, IDM_ROTATE_CW, IDM_SELECT_ALL,
+    IDM_SHORTCUTS, IDM_SIDEBAR, IDM_ZOOM_IN, IDM_ZOOM_OUT, MENU_BAR_HEIGHT, TOP_MENUS,
+};
+use crate::theme::Theme;
+use crate::ui::{
+    build_toolbar_layout, d2d_color, draw_icon, find_bar_buttons, find_bar_rect,
+    make_stroke_style, ButtonRect, ToolBtn, ToolbarLayout, FIND_BAR_H, PAGE_GAP, PAGE_PAD,
+    SIDEBAR_WIDTH, TOOLBAR_HEIGHT,
+};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+
+thread_local! {
+    static ORIG_PAGE_EDIT_PROC: Cell<WNDPROC> = const { Cell::new(None) };
+    static ORIG_FIND_EDIT_PROC: Cell<WNDPROC> = const { Cell::new(None) };
+}
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, GlobalFree, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows_numerics::Vector2 as D2D_POINT_2F;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
+    SetTextColor, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HBRUSH,
+    HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, SetScrollInfo, WM_MOUSELEAVE,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetScrollInfo,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, SendMessageW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
+    GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW, IDC_HAND, IDC_IBEAM, SB_VERT, SIF_ALL,
+    SCROLLINFO, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, WM_APP, WM_CHAR, WM_COMMAND,
+    WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES,
+    WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL, WINDOWPLACEMENT,
+    WINDOW_STYLE, WNDPROC, WS_CHILD, WS_VISIBLE,
+};
+
+// Documented uxtheme.dll export to match Win32 scrollbar theme with Light/Dark mode.
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(hwnd: HWND, pszSubAppName: *const u16, pszSubIdList: *const u16) -> i32;
+}
+
+const WM_APP_SEARCH_STEP: u32 = WM_APP + 1;
+const TIMER_TOAST: usize = 1;
+
+const ID_PAGE_EDIT: usize = 201;
+const ID_FIND_EDIT: usize = 202;
+
+const ZOOM_MIN: f32 = 0.25;
+const ZOOM_MAX: f32 = 6.0;
+const ZOOM_STEPS: &[f32] = &[
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0,
+];
+
+const BOOKMARK_ROW_H: f32 = 28.0;
+const SCROLL_SCALE_MAX: f32 = 30_000.0;
+
+#[derive(Clone, Copy)]
+struct PagePos {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FitMode {
+    None,
+    Width,
+    Page,
+}
+
+#[derive(Clone, Copy)]
+struct TextSelection {
+    page: usize,
+    anchor: i32,
+    focus: i32,
+}
+
+struct SearchState {
+    query: String,
+    query_utf16: Vec<u16>,
+    next_page: usize,
+    matches: Vec<SearchMatch>,
+    active_idx: Option<usize>,
+    in_progress: bool,
+    generation: u64,
+}
+
+impl SearchState {
+    fn new() -> Self {
+        Self {
+            query: String::new(),
+            query_utf16: Vec::new(),
+            next_page: 0,
+            matches: Vec::new(),
+            active_idx: None,
+            in_progress: false,
+            generation: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.query.clear();
+        self.query_utf16.clear();
+        self.next_page = 0;
+        self.matches.clear();
+        self.active_idx = None;
+        self.in_progress = false;
+    }
+
+    fn start(&mut self, query: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        self.query = query.to_string();
+        self.query_utf16 = query.encode_utf16().chain(std::iter::once(0)).collect();
+        self.next_page = 0;
+        self.matches.clear();
+        self.active_idx = None;
+        self.in_progress = !query.is_empty();
+    }
+}
+
+/// Modal actions returned from `App::handle_message` and executed after releasing `&mut App`
+/// to prevent re-entrant aliasing UB during nested Win32 modal loops.
+pub enum DeferredAction {
+    PickAndOpen,
+    OpenPath(PathBuf),
+    Reload {
+        path: PathBuf,
+        page: usize,
+        zoom: f32,
+        rotate: i32,
+        keep_fit: bool,
+    },
+    OpenMenu(usize),
+    ContextMenu(i32, i32),
+    Properties,
+    Print,
+    About,
+    Shortcuts,
+}
+
+pub struct App {
+    hwnd: HWND,
+    page_edit: HWND,
+    find_edit: HWND,
+    orig_page_edit_proc: WNDPROC,
+    orig_find_edit_proc: WNDPROC,
+    edit_font: HFONT,
+    edit_bg_brush: HBRUSH,
+
+    d2d_factory: ID2D1Factory,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    stroke_style: Option<ID2D1StrokeStyle>,
+    fmt_ui: IDWriteTextFormat,
+    fmt_ui_center: IDWriteTextFormat,
+    fmt_ui_small: IDWriteTextFormat,
+    fmt_title: IDWriteTextFormat,
+    fmt_btn: IDWriteTextFormat,
+
+    win_w_dip: f32,
+    win_h_dip: f32,
+    dpi_scale: f32,
+
+    pub theme: Theme,
+    pub config: AppConfig,
+    doc: Option<Document>,
+    cache: PageBitmapCache,
+
+    page_positions: Vec<PagePos>,
+    doc_total_h: f32,
+    doc_max_w: f32,
+
+    zoom: f32,
+    fit_mode: FitMode,
+    rotate: i32,
+    scroll_x: f32,
+    scroll_y: f32,
+    current_page: usize,
+
+    sidebar_open: bool,
+    sidebar_scroll: f32,
+    hovered_bookmark: Option<usize>,
+
+    find_open: bool,
+    search: SearchState,
+
+    hovered_menu: Option<usize>,
+    active_menu: Option<usize>,
+    hovered_btn: Option<ToolBtn>,
+    tracking_mouse: bool,
+    cursor_kind: CursorKind,
+
+    selection: Option<TextSelection>,
+    selecting: bool,
+    drag_start: Option<(f32, f32)>,
+
+    fullscreen: bool,
+    saved_placement: Option<WINDOWPLACEMENT>,
+    saved_style: u32,
+
+    toast: Option<String>,
+    syncing_page_edit: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CursorKind {
+    Arrow,
+    Hand,
+    IBeam,
+}
+
+impl App {
+    pub fn new(hwnd: HWND) -> Result<Box<Self>, String> {
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+        let dpi_scale = dpi / 96.0;
+
+        let d2d_factory: ID2D1Factory = unsafe {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                .map_err(|e| format!("Direct2D init failed: {e}"))?
+        };
+        let dwrite_factory: IDWriteFactory = unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DirectWrite init failed: {e}"))?
+        };
+        let stroke_style = make_stroke_style(&d2d_factory);
+
+        let make_fmt = |size: f32, bold: bool, align: i32| -> Result<IDWriteTextFormat, String> {
+            let weight = if bold {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            };
+            // Windows 11 native font; DirectWrite falls back cleanly to Segoe UI if unavailable.
+            let fmt = unsafe {
+                dwrite_factory
+                    .CreateTextFormat(
+                        w!("Segoe UI Variable Text"),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        w!("en-us"),
+                    )
+                    .or_else(|_| {
+                        dwrite_factory.CreateTextFormat(
+                            w!("Segoe UI"),
+                            None,
+                            weight,
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            size,
+                            w!("en-us"),
+                        )
+                    })
+                    .map_err(|e| format!("TextFormat failed: {e}"))?
+            };
+            unsafe {
+                let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let talign = match align {
+                    1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+                    2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+                };
+                let _ = fmt.SetTextAlignment(talign);
+            }
+            Ok(fmt)
+        };
+
+        let fmt_ui = make_fmt(13.0, false, 0)?;
+        let fmt_ui_center = make_fmt(12.5, false, 1)?;
+        let fmt_ui_small = make_fmt(11.5, false, 2)?;
+        let fmt_title = make_fmt(26.0, true, 1)?;
+        let fmt_btn = make_fmt(13.5, true, 1)?;
+
+        let config = AppConfig::load();
+        let theme = Theme::for_mode(config.dark_mode);
+        let edit_bg_brush = unsafe { CreateSolidBrush(COLORREF(theme.input_bg_hex_bgr())) };
+        let edit_font = Self::create_edit_font(dpi_scale);
+
+        let mut app = Box::new(Self {
+            hwnd,
+            page_edit: HWND::default(),
+            find_edit: HWND::default(),
+            orig_page_edit_proc: None,
+            orig_find_edit_proc: None,
+            edit_font,
+            edit_bg_brush,
+            d2d_factory,
+            rt: None,
+            brush: None,
+            stroke_style,
+            fmt_ui,
+            fmt_ui_center,
+            fmt_ui_small,
+            fmt_title,
+            fmt_btn,
+            win_w_dip: 1080.0,
+            win_h_dip: 720.0,
+            dpi_scale,
+            theme,
+            config,
+            doc: None,
+            cache: PageBitmapCache::new(CACHE_BUDGET_BYTES),
+            page_positions: Vec::new(),
+            doc_total_h: 0.0,
+            doc_max_w: 0.0,
+            zoom: 1.0,
+            fit_mode: FitMode::Width,
+            rotate: 0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            current_page: 0,
+            sidebar_open: false,
+            sidebar_scroll: 0.0,
+            hovered_bookmark: None,
+            find_open: false,
+            search: SearchState::new(),
+            hovered_menu: None,
+            active_menu: None,
+            hovered_btn: None,
+            tracking_mouse: false,
+            cursor_kind: CursorKind::Arrow,
+            selection: None,
+            selecting: false,
+            drag_start: None,
+            fullscreen: false,
+            saved_placement: None,
+            saved_style: 0,
+            toast: None,
+            syncing_page_edit: false,
+        });
+
+        app.apply_dwm_attributes();
+        app.create_child_edits();
+        app.update_size();
+        unsafe { DragAcceptFiles(hwnd, true) };
+        Ok(app)
+    }
+
+    fn create_edit_font(dpi_scale: f32) -> HFONT {
+        let px = -(13.0 * dpi_scale).round() as i32;
+        unsafe {
+            CreateFontW(
+                px,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                FONT_CHARSET(0),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(0),
+                0,
+                w!("Segoe UI"),
+            )
+        }
+    }
+
+    pub fn attach_child_cell(&self, cell: *const RefCell<App>) {
+        let ptr = cell as isize;
+        unsafe {
+            if !self.page_edit.0.is_null() {
+                SetWindowLongPtrW(self.page_edit, GWLP_USERDATA, ptr);
+            }
+            if !self.find_edit.0.is_null() {
+                SetWindowLongPtrW(self.find_edit, GWLP_USERDATA, ptr);
+            }
+        }
+    }
+
+    pub fn document(&self) -> Option<&Document> {
+        self.doc.as_ref()
+    }
+
+    pub fn current_page(&self) -> usize {
+        self.current_page
+    }
+
+    pub fn rotate(&self) -> i32 {
+        self.rotate
+    }
+
+    pub fn dpi_scale(&self) -> f32 {
+        self.dpi_scale
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    pub fn set_active_menu(&mut self, idx: Option<usize>) {
+        self.active_menu = idx;
+        self.hovered_menu = idx;
+        self.invalidate();
+    }
+
+    pub fn render_now(&mut self) {
+        self.render();
+    }
+
+    fn create_child_edits(&mut self) {
+        unsafe {
+            if let Ok(pe) = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x0001 | 0x0080), // ES_CENTER | ES_AUTOHSCROLL
+                0,
+                0,
+                40,
+                22,
+                Some(self.hwnd),
+                Some(HMENU(ID_PAGE_EDIT as *mut _)),
+                None,
+                None,
+            ) {
+                self.page_edit = pe;
+                SendMessageW(
+                    pe,
+                    WM_SETFONT,
+                    Some(WPARAM(self.edit_font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                let prev = SetWindowLongPtrW(pe, GWLP_WNDPROC, page_edit_proc as *const () as isize);
+                self.orig_page_edit_proc = std::mem::transmute(prev);
+                ORIG_PAGE_EDIT_PROC.set(self.orig_page_edit_proc);
+            }
+
+            if let Ok(fe) = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WINDOW_STYLE(0x0080), // ES_AUTOHSCROLL (hidden initially)
+                0,
+                0,
+                160,
+                22,
+                Some(self.hwnd),
+                Some(HMENU(ID_FIND_EDIT as *mut _)),
+                None,
+                None,
+            ) {
+                self.find_edit = fe;
+                SendMessageW(
+                    fe,
+                    WM_SETFONT,
+                    Some(WPARAM(self.edit_font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                let prev = SetWindowLongPtrW(fe, GWLP_WNDPROC, find_edit_proc as *const () as isize);
+                self.orig_find_edit_proc = std::mem::transmute(prev);
+                ORIG_FIND_EDIT_PROC.set(self.orig_find_edit_proc);
+            }
+        }
+    }
+
+    fn apply_dwm_attributes(&self) {
+        unsafe {
+            let dark: i32 = if self.theme.is_dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let corner = DWMWCP_ROUND.0;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            // Match native scrollbar theme (DarkMode_Explorer vs Explorer)
+            let theme_name = if self.theme.is_dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
+            };
+            let _ = SetWindowTheme(self.hwnd, theme_name.as_ptr(), std::ptr::null());
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    fn ensure_render_target(&mut self) -> bool {
+        if self.rt.is_some() {
+            return true;
+        }
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: self.dpi_scale * 96.0,
+            dpiY: self.dpi_scale * 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: self.hwnd,
+            pixelSize: D2D_SIZE_U { width: w, height: h },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        match unsafe {
+            self.d2d_factory
+                .CreateHwndRenderTarget(&rt_props, &hwnd_props)
+        } {
+            Ok(rt) => {
+                let brush = unsafe { rt.CreateSolidColorBrush(&d2d_color(self.theme.text), None).ok() };
+                self.rt = Some(rt);
+                self.brush = brush;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn discard_render_target(&mut self) {
+        self.cache.clear();
+        self.brush = None;
+        self.rt = None;
+    }
+
+    fn menubar_top(&self) -> f32 {
+        if self.fullscreen {
+            0.0
+        } else {
+            MENU_BAR_HEIGHT
+        }
+    }
+
+    fn toolbar_top(&self) -> f32 {
+        if self.fullscreen {
+            0.0
+        } else {
+            MENU_BAR_HEIGHT + TOOLBAR_HEIGHT
+        }
+    }
+
+    fn sidebar_w(&self) -> f32 {
+        if self.sidebar_open && self.doc.is_some() && !self.fullscreen {
+            SIDEBAR_WIDTH
+        } else {
+            0.0
+        }
+    }
+
+    fn viewport(&self) -> (f32, f32, f32, f32) {
+        let left = self.sidebar_w();
+        let top = self.toolbar_top();
+        let w = (self.win_w_dip - left).max(1.0);
+        let h = (self.win_h_dip - top).max(1.0);
+        (left, top, w, h)
+    }
+
+    fn position_child_edits(&self) {
+        let s = self.dpi_scale;
+        unsafe {
+            if self.fullscreen {
+                let _ = ShowWindow(self.page_edit, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            } else {
+                let tb = build_toolbar_layout(
+                    self.win_w_dip,
+                    self.menubar_top(),
+                    self.doc.is_some(),
+                    self.sidebar_open,
+                    self.fit_mode == FitMode::Width,
+                    self.fit_mode == FitMode::Page,
+                    self.find_open,
+                    self.theme.is_dark,
+                );
+                let pb = tb.page_box;
+                let px = ((pb.left + 3.0) * s).round() as i32;
+                let py = ((pb.top + 4.0) * s).round() as i32;
+                let pw = ((pb.right - pb.left - 6.0) * s).round().max(10.0) as i32;
+                let ph = ((pb.bottom - pb.top - 7.0) * s).round().max(10.0) as i32;
+                let _ = SetWindowPos(self.page_edit, None, px, py, pw, ph, SWP_NOZORDER);
+                let _ = ShowWindow(
+                    self.page_edit,
+                    if self.doc.is_some() {
+                        SW_SHOW
+                    } else {
+                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE
+                    },
+                );
+            }
+
+            if self.find_open && self.doc.is_some() {
+                let bar = find_bar_rect(self.win_w_dip, self.toolbar_top());
+                let btns = find_bar_buttons(bar);
+                let fx = ((bar.left + 12.0) * s).round() as i32;
+                let fy = ((bar.top + 9.0) * s).round() as i32;
+                let fw = ((btns[0].x - bar.left - 78.0) * s).round().max(60.0) as i32;
+                let fh = ((FIND_BAR_H - 18.0) * s).round().max(14.0) as i32;
+                let _ = SetWindowPos(self.find_edit, None, fx, fy, fw, fh, SWP_NOZORDER);
+                let _ = ShowWindow(self.find_edit, SW_SHOW);
+            } else {
+                let _ = ShowWindow(self.find_edit, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            }
+        }
+    }
+
+    fn sync_page_edit(&mut self) {
+        if self.page_edit.0.is_null() {
+            return;
+        }
+        let text = if self.doc.is_some() {
+            format!("{}", self.current_page + 1)
+        } else {
+            String::new()
+        };
+        let w = to_wide(&text);
+        self.syncing_page_edit = true;
+        unsafe {
+            let _ = SetWindowTextW(self.page_edit, PCWSTR(w.as_ptr()));
+            let _ = InvalidateRect(Some(self.page_edit), None, true);
+        }
+        self.syncing_page_edit = false;
+    }
+
+    fn update_title(&self) {
+        let title = match &self.doc {
+            Some(d) => format!("{} — RustyPDF", d.title),
+            None => "RustyPDF".to_string(),
+        };
+        let w = to_wide(&title);
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(w.as_ptr()));
+        }
+    }
+
+    fn update_size(&mut self) {
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let pw = (rc.right - rc.left).max(1) as u32;
+        let ph = (rc.bottom - rc.top).max(1) as u32;
+        self.win_w_dip = pw as f32 / self.dpi_scale;
+        self.win_h_dip = ph as f32 / self.dpi_scale;
+
+        if let Some(rt) = &self.rt {
+            let _ = unsafe { rt.Resize(&D2D_SIZE_U { width: pw, height: ph }) };
+        }
+        if self.fit_mode != FitMode::None {
+            self.recompute_fit_zoom();
+        }
+        self.relayout_pages();
+        self.clamp_scroll();
+        self.update_scrollbar();
+        self.position_child_edits();
+    }
+
+    fn recompute_fit_zoom(&mut self) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let (_, _, vw, vh) = self.viewport();
+        let (pw, ph) = doc.rotated_page_size(self.current_page, self.rotate);
+        let avail_w = (vw - PAGE_PAD * 2.0).max(80.0);
+        let avail_h = (vh - PAGE_PAD * 2.0).max(80.0);
+        let z = match self.fit_mode {
+            FitMode::Width => avail_w / pw.max(1.0),
+            FitMode::Page => (avail_w / pw.max(1.0)).min(avail_h / ph.max(1.0)),
+            FitMode::None => self.zoom,
+        };
+        // PDF points are 72 DPI; DIPs are 96 DPI (96/72 = 1.3333). Wait: let zoom=1.0 mean
+        // 1 PDF pt = 96/72 DIP (physical actual size 100%)? Using direct scale factor keeps
+        // fit-width intuitive and makes 100% match standard PDF viewers (1.333x of 72pt).
+        self.zoom = z.clamp(ZOOM_MIN, ZOOM_MAX);
+    }
+
+    fn relayout_pages(&mut self) {
+        self.page_positions.clear();
+        let Some(doc) = &self.doc else {
+            self.doc_total_h = 0.0;
+            self.doc_max_w = 0.0;
+            return;
+        };
+        let (_, _, vw, _) = self.viewport();
+        let count = doc.page_count();
+        self.page_positions.reserve(count);
+
+        let mut max_w = 0.0f32;
+        for i in 0..count {
+            let (pw, _) = doc.rotated_page_size(i, self.rotate);
+            let dw = pw * self.zoom;
+            if dw > max_w {
+                max_w = dw;
+            }
+        }
+        self.doc_max_w = max_w;
+        let content_w = vw.max(max_w + PAGE_PAD * 2.0);
+
+        let mut y = PAGE_PAD;
+        for i in 0..count {
+            let (pw, ph) = doc.rotated_page_size(i, self.rotate);
+            let dw = pw * self.zoom;
+            let dh = ph * self.zoom;
+            let x = ((content_w - dw) * 0.5).max(PAGE_PAD);
+            self.page_positions.push(PagePos { x, y, w: dw, h: dh });
+            y += dh + PAGE_GAP;
+        }
+        self.doc_total_h = if count > 0 {
+            y - PAGE_GAP + PAGE_PAD
+        } else {
+            0.0
+        };
+    }
+
+    fn clamp_scroll(&mut self) {
+        let (_, _, vw, vh) = self.viewport();
+        let max_y = (self.doc_total_h - vh).max(0.0);
+        let max_x = ((self.doc_max_w + PAGE_PAD * 2.0) - vw).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, max_y);
+        self.scroll_x = self.scroll_x.clamp(0.0, max_x);
+        let bm_count = self.doc.as_ref().map_or(0, |d| d.bookmarks.len());
+        let total_bm_h = bm_count as f32 * BOOKMARK_ROW_H + 16.0;
+        let max_s = (total_bm_h - (self.win_h_dip - self.toolbar_top() - 34.0)).max(0.0);
+        self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, max_s);
+        self.update_current_page_from_scroll();
+    }
+
+    fn update_current_page_from_scroll(&mut self) {
+        if self.page_positions.is_empty() {
+            return;
+        }
+        let (_, _, _, vh) = self.viewport();
+        let probe = self.scroll_y + vh * 0.32;
+        let idx = self
+            .page_positions
+            .partition_point(|p| p.y + p.h + PAGE_GAP * 0.5 <= probe);
+        let clamped = idx.min(self.page_positions.len() - 1);
+        if clamped != self.current_page {
+            self.current_page = clamped;
+            if let Some(doc) = &self.doc {
+                self.config.update_last_page(&doc.path, clamped);
+            }
+            self.sync_page_edit();
+        }
+    }
+
+    fn update_scrollbar(&self) {
+        let (_, _, _, vh) = self.viewport();
+        let has_scroll = self.doc.is_some() && self.doc_total_h > vh + 1.0;
+        let (nmax, npage, npos) = if has_scroll {
+            let scale = if self.doc_total_h > SCROLL_SCALE_MAX {
+                SCROLL_SCALE_MAX / self.doc_total_h
+            } else {
+                1.0
+            };
+            (
+                (self.doc_total_h * scale).round() as i32,
+                (vh * scale).round().max(1.0) as u32,
+                (self.scroll_y * scale).round() as i32,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        let si = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_ALL,
+            nMin: 0,
+            nMax: nmax,
+            nPage: npage,
+            nPos: npos,
+            nTrackPos: 0,
+        };
+        unsafe {
+            SetScrollInfo(self.hwnd, SB_VERT, &si, true);
+        }
+    }
+
+    fn scroll_scale(&self) -> f32 {
+        if self.doc_total_h > SCROLL_SCALE_MAX {
+            SCROLL_SCALE_MAX / self.doc_total_h
+        } else {
+            1.0
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(msg.into());
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_TOAST, 1800, None);
+        }
+        self.invalidate();
+    }
+
+    pub fn install_document(&mut self, doc: Document, restore: Option<(usize, f32, i32, bool)>) {
+        // Persist last-read page of the document being replaced.
+        if let Some(prev) = &self.doc {
+            self.config.update_last_page(&prev.path, self.current_page);
+        }
+
+        self.cache.clear();
+        self.search.clear();
+        self.selection = None;
+        self.selecting = false;
+        self.sidebar_scroll = 0.0;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        self.current_page = 0;
+
+        if restore.is_none() && !self.find_edit.0.is_null() {
+            unsafe {
+                let _ = SetWindowTextW(self.find_edit, w!(""));
+            }
+        }
+
+        let target_page = if let Some((page, zoom, rotate, keep_fit)) = restore {
+            self.rotate = rotate & 3;
+            self.zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+            if !keep_fit {
+                self.fit_mode = FitMode::None;
+            }
+            Some(page)
+        } else {
+            self.rotate = 0;
+            self.fit_mode = FitMode::Width;
+            // Show Contents panel automatically when the PDF includes bookmarks/outline.
+            self.sidebar_open = !doc.bookmarks.is_empty();
+            self.config.last_page_for(&doc.path)
+        };
+
+        let doc_path = doc.path.clone();
+        self.doc = Some(doc);
+        if self.fit_mode != FitMode::None {
+            self.recompute_fit_zoom();
+        }
+        self.relayout_pages();
+
+        if let Some(page) = target_page {
+            self.jump_to_page(page);
+            if restore.is_some() {
+                self.show_toast("Reloaded");
+            } else {
+                self.show_toast(format!("Resumed at page {}", self.current_page + 1));
+            }
+        } else {
+            self.clamp_scroll();
+            self.update_scrollbar();
+        }
+
+        self.config.touch_recent(&doc_path, self.current_page);
+        self.config.save_if_dirty();
+
+        self.position_child_edits();
+        self.sync_page_edit();
+        self.update_title();
+        self.invalidate();
+    }
+
+    fn close_document(&mut self) {
+        if let Some(doc) = &self.doc {
+            self.config.update_last_page(&doc.path, self.current_page);
+            self.config.save_if_dirty();
+        }
+        self.doc = None;
+        self.cache.clear();
+        self.discard_render_target();
+        self.search.clear();
+        self.selection = None;
+        self.selecting = false;
+        self.find_open = false;
+        self.sidebar_open = false;
+        self.sidebar_scroll = 0.0;
+        self.page_positions.clear();
+        self.doc_total_h = 0.0;
+        self.doc_max_w = 0.0;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        self.current_page = 0;
+        self.rotate = 0;
+        self.fit_mode = FitMode::Width;
+        if !self.find_edit.0.is_null() {
+            unsafe {
+                let _ = SetWindowTextW(self.find_edit, w!(""));
+            }
+        }
+        self.position_child_edits();
+        self.sync_page_edit();
+        self.update_scrollbar();
+        self.update_title();
+        self.invalidate();
+    }
+
+    fn select_all_on_page(&mut self) {
+        let page = self.current_page;
+        let count = self
+            .doc
+            .as_mut()
+            .map(|d| d.char_count(page))
+            .unwrap_or(0);
+        if count > 0 {
+            self.selection = Some(TextSelection {
+                page,
+                anchor: 0,
+                focus: count - 1,
+            });
+            self.invalidate();
+            self.show_toast("Selected page text");
+        }
+    }
+
+    fn reload_action(&self) -> Option<DeferredAction> {
+        let path = self.doc.as_ref()?.path.clone();
+        Some(DeferredAction::Reload {
+            path,
+            page: self.current_page,
+            zoom: self.zoom,
+            rotate: self.rotate,
+            keep_fit: self.fit_mode != FitMode::None,
+        })
+    }
+
+    fn jump_to_page(&mut self, index: usize) {
+        if self.page_positions.is_empty() {
+            return;
+        }
+        let idx = index.min(self.page_positions.len() - 1);
+        let pos = self.page_positions[idx];
+        self.scroll_y = (pos.y - PAGE_PAD * 0.5).max(0.0);
+        self.current_page = idx;
+        self.clamp_scroll();
+        self.update_scrollbar();
+        self.sync_page_edit();
+        self.invalidate();
+    }
+
+    fn set_zoom(&mut self, new_zoom: f32, anchor_y_dip: Option<f32>) {
+        if self.doc.is_none() {
+            return;
+        }
+        let old_total = self.doc_total_h.max(1.0);
+        let (_, top, _, vh) = self.viewport();
+        let ay = anchor_y_dip.unwrap_or(top + vh * 0.5) - top;
+        let old_ratio = (self.scroll_y + ay) / old_total;
+
+        self.fit_mode = FitMode::None;
+        self.zoom = new_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+        self.relayout_pages();
+
+        self.scroll_y = old_ratio * self.doc_total_h.max(1.0) - ay;
+        self.clamp_scroll();
+        self.update_scrollbar();
+        self.invalidate();
+    }
+
+    fn zoom_step(&mut self, dir: i32, anchor_y_dip: Option<f32>) {
+        let cur = self.zoom;
+        let next = if dir > 0 {
+            ZOOM_STEPS
+                .iter()
+                .copied()
+                .find(|&z| z > cur + 0.01)
+                .unwrap_or(ZOOM_MAX)
+        } else {
+            ZOOM_STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&z| z < cur - 0.01)
+                .unwrap_or(ZOOM_MIN)
+        };
+        self.set_zoom(next, anchor_y_dip);
+    }
+
+    fn set_fit_mode(&mut self, mode: FitMode) {
+        if self.doc.is_none() {
+            return;
+        }
+        let keep_page = self.current_page;
+        self.fit_mode = mode;
+        self.recompute_fit_zoom();
+        self.relayout_pages();
+        self.jump_to_page(keep_page);
+    }
+
+    fn rotate_by(&mut self, steps_cw: i32) {
+        if self.doc.is_none() {
+            return;
+        }
+        let keep_page = self.current_page;
+        self.rotate = (self.rotate + steps_cw).rem_euclid(4);
+        self.selection = None;
+        self.cache.clear(); // Drop stale-rotation bitmaps immediately to keep RAM low.
+        if self.fit_mode != FitMode::None {
+            self.recompute_fit_zoom();
+        }
+        self.relayout_pages();
+        self.jump_to_page(keep_page);
+        self.show_toast(format!("Rotated {}°", self.rotate * 90));
+    }
+
+    fn rotate_cw(&mut self) {
+        self.rotate_by(1);
+    }
+
+    fn rotate_ccw(&mut self) {
+        self.rotate_by(-1);
+    }
+
+    fn toggle_theme(&mut self) {
+        let dark = !self.theme.is_dark;
+        self.theme = Theme::for_mode(dark);
+        self.config.set_dark_mode(dark);
+        self.config.save_if_dirty();
+        self.cache.clear();
+        unsafe {
+            if !self.edit_bg_brush.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.edit_bg_brush.0));
+            }
+            self.edit_bg_brush = CreateSolidBrush(COLORREF(self.theme.input_bg_hex_bgr()));
+            let _ = InvalidateRect(Some(self.page_edit), None, true);
+            let _ = InvalidateRect(Some(self.find_edit), None, true);
+        }
+        self.apply_dwm_attributes();
+        self.invalidate();
+    }
+
+    fn toggle_sidebar(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        self.sidebar_open = !self.sidebar_open;
+        if self.fit_mode != FitMode::None {
+            self.recompute_fit_zoom();
+        }
+        self.relayout_pages();
+        self.clamp_scroll();
+        self.update_scrollbar();
+        self.invalidate();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        unsafe {
+            if !self.fullscreen {
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
+                    self.saved_placement = Some(wp);
+                }
+                let style = GetWindowLongPtrW(
+                    self.hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                ) as u32;
+                self.saved_style = style;
+                let fs_style = style & !(0x00C00000 | 0x00040000); // remove WS_CAPTION | WS_THICKFRAME
+                SetWindowLongPtrW(
+                    self.hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                    fs_style as isize,
+                );
+                let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                    self.hwnd,
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                );
+                let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+                    cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mi.rcMonitor.right - mi.rcMonitor.left,
+                    mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    SWP_FRAMECHANGED,
+                );
+                self.fullscreen = true;
+            } else {
+                if self.saved_style != 0 {
+                    SetWindowLongPtrW(
+                        self.hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                        self.saved_style as isize,
+                    );
+                }
+                if let Some(wp) = self.saved_placement.take() {
+                    let _ = SetWindowPlacement(self.hwnd, &wp);
+                }
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_FRAMECHANGED,
+                );
+                self.fullscreen = false;
+            }
+        }
+        self.update_size();
+        self.invalidate();
+    }
+
+    fn open_find(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        self.find_open = true;
+        self.position_child_edits();
+        unsafe {
+            let _ = SetFocus(Some(self.find_edit));
+            SendMessageW(
+                self.find_edit,
+                0x00B1, // EM_SETSEL
+                Some(WPARAM(0)),
+                Some(LPARAM(-1)),
+            );
+        }
+        self.invalidate();
+    }
+
+    fn close_find(&mut self) {
+        self.find_open = false;
+        self.search.clear();
+        self.position_child_edits();
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        self.invalidate();
+    }
+
+    fn trigger_search(&mut self) {
+        let len = unsafe { GetWindowTextLengthW(self.find_edit) };
+        if len <= 0 {
+            self.search.clear();
+            self.invalidate();
+            return;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = unsafe { GetWindowTextW(self.find_edit, &mut buf) };
+        let q = String::from_utf16_lossy(&buf[..copied as usize]);
+        if q.trim().is_empty() {
+            self.search.clear();
+            self.invalidate();
+            return;
+        }
+        if q == self.search.query {
+            self.step_search_match(1);
+            return;
+        }
+        self.search.start(&q);
+        let gen = self.search.generation;
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_APP_SEARCH_STEP, WPARAM(gen as usize), LPARAM(0));
+        }
+        self.invalidate();
+    }
+
+    fn run_search_step(&mut self, gen: usize) {
+        if !self.search.in_progress || (self.search.generation as usize) != gen {
+            return;
+        }
+        let Some(doc) = self.doc.as_mut() else {
+            self.search.in_progress = false;
+            return;
+        };
+        let total = doc.page_count();
+        let batch_end = (self.search.next_page + 16).min(total);
+        let prev_len = self.search.matches.len();
+
+        for p in self.search.next_page..batch_end {
+            doc.search_page(p, &self.search.query_utf16, &mut self.search.matches);
+        }
+        self.search.next_page = batch_end;
+
+        if self.search.active_idx.is_none() && !self.search.matches.is_empty() {
+            // Select first match on or after current page.
+            let idx = self
+                .search
+                .matches
+                .iter()
+                .position(|m| m.page >= self.current_page)
+                .unwrap_or(0);
+            self.search.active_idx = Some(idx);
+            self.scroll_to_match(idx);
+        }
+
+        if self.search.next_page < total {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(self.hwnd),
+                    WM_APP_SEARCH_STEP,
+                    WPARAM(gen),
+                    LPARAM(0),
+                );
+            }
+        } else {
+            self.search.in_progress = false;
+            if self.search.matches.is_empty() {
+                self.show_toast("No matches found");
+            }
+        }
+
+        if self.search.matches.len() != prev_len || !self.search.in_progress {
+            self.invalidate();
+        }
+    }
+
+    fn step_search_match(&mut self, dir: i32) {
+        let len = self.search.matches.len();
+        if len == 0 {
+            return;
+        }
+        let next = match self.search.active_idx {
+            Some(i) if dir >= 0 => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None => 0,
+        };
+        self.search.active_idx = Some(next);
+        self.scroll_to_match(next);
+        self.invalidate();
+    }
+
+    fn scroll_to_match(&mut self, match_idx: usize) {
+        let Some(m) = self.search.matches.get(match_idx) else {
+            return;
+        };
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let Some(pos) = self.page_positions.get(m.page).copied() else {
+            return;
+        };
+        let Some(&(pw, ph)) = doc.page_sizes.get(m.page) else {
+            self.jump_to_page(m.page);
+            return;
+        };
+        let Some(r) = m.rects.first() else {
+            self.jump_to_page(m.page);
+            return;
+        };
+        let (_, ny0, _, ny1) = r.to_norm(pw, ph, self.rotate);
+        let match_y = pos.y + (ny0 + ny1) * 0.5 * pos.h;
+        let (_, _, _, vh) = self.viewport();
+        self.scroll_y = (match_y - vh * 0.42).max(0.0);
+        self.clamp_scroll();
+        self.update_scrollbar();
+    }
+
+    fn copy_selection(&mut self) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let text = doc.extract_text(sel.page, sel.anchor, sel.focus);
+        if text.is_empty() {
+            return;
+        }
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+        unsafe {
+            if OpenClipboard(Some(self.hwnd)).is_ok() {
+                let _ = EmptyClipboard();
+                if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+                    let dst = GlobalLock(hmem);
+                    if !dst.is_null() {
+                        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst as *mut u16, wide.len());
+                        let _ = GlobalUnlock(hmem);
+                        if SetClipboardData(
+                            CF_UNICODETEXT.0 as u32,
+                            Some(windows::Win32::Foundation::HANDLE(hmem.0)),
+                        )
+                        .is_err()
+                        {
+                            let _ = GlobalFree(Some(hmem));
+                        }
+                    } else {
+                        let _ = GlobalFree(Some(hmem));
+                    }
+                }
+                let _ = CloseClipboard();
+                self.show_toast("Copied to clipboard");
+            }
+        }
+    }
+
+    fn handle_action(&mut self, btn: ToolBtn) -> Option<DeferredAction> {
+        match btn {
+            ToolBtn::Open | ToolBtn::EmptyOpen => return Some(DeferredAction::PickAndOpen),
+            ToolBtn::Sidebar => self.toggle_sidebar(),
+            ToolBtn::PrevPage => {
+                if self.current_page > 0 {
+                    self.jump_to_page(self.current_page - 1);
+                }
+            }
+            ToolBtn::NextPage => {
+                if let Some(doc) = &self.doc {
+                    if self.current_page + 1 < doc.page_count() {
+                        self.jump_to_page(self.current_page + 1);
+                    }
+                }
+            }
+            ToolBtn::ZoomOut => self.zoom_step(-1, None),
+            ToolBtn::ZoomIn => self.zoom_step(1, None),
+            ToolBtn::FitWidth => self.set_fit_mode(FitMode::Width),
+            ToolBtn::FitPage => self.set_fit_mode(FitMode::Page),
+            ToolBtn::Rotate => self.rotate_cw(),
+            ToolBtn::Find => {
+                if self.find_open {
+                    self.close_find();
+                } else {
+                    self.open_find();
+                }
+            }
+            ToolBtn::Theme => self.toggle_theme(),
+            ToolBtn::Print => {
+                if self.doc.is_some() {
+                    return Some(DeferredAction::Print);
+                }
+            }
+            ToolBtn::FindPrev => self.step_search_match(-1),
+            ToolBtn::FindNext => self.step_search_match(1),
+            ToolBtn::FindClose => self.close_find(),
+        }
+        None
+    }
+
+    fn empty_open_button_rect(&self) -> ButtonRect {
+        let (_, top, vw, vh) = self.viewport();
+        let w = 148.0;
+        let h = 40.0;
+        ButtonRect {
+            id: ToolBtn::EmptyOpen,
+            x: (vw - w) * 0.5,
+            y: top + vh * 0.5 + 34.0,
+            w,
+            h,
+            active: false,
+            disabled: false,
+        }
+    }
+
+    pub fn current_menu_state(&self) -> MenuState {
+        let page_count = self.doc.as_ref().map_or(0, |d| d.page_count());
+        MenuState {
+            has_doc: self.doc.is_some(),
+            has_selection: self.selection.is_some(),
+            has_matches: !self.search.matches.is_empty(),
+            can_prev: self.current_page > 0,
+            can_next: page_count > 0 && self.current_page + 1 < page_count,
+            fit_width: self.fit_mode == FitMode::Width,
+            fit_page: self.fit_mode == FitMode::Page,
+            sidebar_open: self.sidebar_open,
+            dark_mode: self.theme.is_dark,
+            fullscreen: self.fullscreen,
+        }
+    }
+
+    fn hit_test_button(&self, x: f32, y: f32) -> Option<ToolBtn> {
+        if self.doc.is_none() {
+            let eb = self.empty_open_button_rect();
+            if eb.contains(x, y) {
+                return Some(ToolBtn::EmptyOpen);
+            }
+        }
+        let mb_top = self.menubar_top();
+        if !self.fullscreen && y >= mb_top && y <= mb_top + TOOLBAR_HEIGHT {
+            let tb = build_toolbar_layout(
+                self.win_w_dip,
+                mb_top,
+                self.doc.is_some(),
+                self.sidebar_open,
+                self.fit_mode == FitMode::Width,
+                self.fit_mode == FitMode::Page,
+                self.find_open,
+                self.theme.is_dark,
+            );
+            for b in tb.buttons {
+                if !b.disabled && b.contains(x, y) {
+                    return Some(b.id);
+                }
+            }
+            return None;
+        }
+        if !self.fullscreen && y < mb_top {
+            return None;
+        }
+        if self.find_open && self.doc.is_some() {
+            let bar = find_bar_rect(self.win_w_dip, self.toolbar_top());
+            for b in find_bar_buttons(bar) {
+                if b.contains(x, y) {
+                    return Some(b.id);
+                }
+            }
+        }
+        None
+    }
+
+    fn hit_test_bookmark(&self, x: f32, y: f32) -> Option<usize> {
+        let sw = self.sidebar_w();
+        let top = self.toolbar_top();
+        if sw <= 0.0 || x >= sw || y <= top + 34.0 {
+            return None;
+        }
+        let doc = self.doc.as_ref()?;
+        let row = ((y - (top + 34.0) + self.sidebar_scroll) / BOOKMARK_ROW_H).floor() as isize;
+        if row >= 0 && (row as usize) < doc.bookmarks.len() {
+            Some(row as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Map window DIP point to `(page_index, norm_x, norm_y)` if inside a page.
+    fn point_to_page_norm(&self, x: f32, y: f32) -> Option<(usize, f32, f32)> {
+        let (vleft, vtop, _, _) = self.viewport();
+        if x < vleft || y < vtop {
+            return None;
+        }
+        let doc_x = x - vleft + self.scroll_x;
+        let doc_y = y - vtop + self.scroll_y;
+        for (i, p) in self.page_positions.iter().enumerate() {
+            if doc_y >= p.y && doc_y <= p.y + p.h && doc_x >= p.x && doc_x <= p.x + p.w {
+                let nx = ((doc_x - p.x) / p.w.max(1.0)).clamp(0.0, 1.0);
+                let ny = ((doc_y - p.y) / p.h.max(1.0)).clamp(0.0, 1.0);
+                return Some((i, nx, ny));
+            }
+        }
+        None
+    }
+
+    fn hit_test_link(&mut self, x: f32, y: f32) -> Option<LinkTarget> {
+        let (page, nx, ny) = self.point_to_page_norm(x, y)?;
+        let rotate = self.rotate;
+        let doc = self.doc.as_mut()?;
+        let &(pw, ph) = doc.page_sizes.get(page)?;
+        for link in doc.page_links(page) {
+            let (lx0, ly0, lx1, ly1) = link.rect.to_norm(pw, ph, rotate);
+            if nx >= lx0 && nx <= lx1 && ny >= ly0 && ny <= ly1 {
+                return Some(link.target.clone());
+            }
+        }
+        None
+    }
+
+    fn open_uri(uri: &str) {
+        if !(uri.starts_with("http://")
+            || uri.starts_with("https://")
+            || uri.starts_with("mailto:"))
+        {
+            return;
+        }
+        let wide = to_wide(uri);
+        unsafe {
+            ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOW);
+        }
+    }
+
+    fn render(&mut self) {
+        if !self.ensure_render_target() {
+            return;
+        }
+        let Some(rt) = self.rt.clone() else {
+            return;
+        };
+        let Some(brush) = self.brush.clone() else {
+            return;
+        };
+
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&d2d_color(self.theme.canvas_bg)));
+        }
+
+        if self.doc.is_some() {
+            self.draw_pages(&rt, &brush);
+        } else {
+            self.draw_empty_state(&rt, &brush);
+        }
+
+        if self.sidebar_w() > 0.0 {
+            self.draw_sidebar(&rt, &brush);
+        }
+        if !self.fullscreen {
+            draw_menu_bar(
+                &rt,
+                &brush,
+                &self.fmt_ui_center,
+                &self.theme,
+                self.win_w_dip,
+                self.hovered_menu,
+                self.active_menu,
+            );
+            self.draw_toolbar(&rt, &brush);
+        }
+        if self.find_open && self.doc.is_some() {
+            self.draw_find_bar(&rt, &brush);
+        }
+        if let Some(toast) = &self.toast {
+            self.draw_toast(&rt, &brush, toast);
+        }
+
+        let res = unsafe { rt.EndDraw(None, None) };
+        if res.is_err() {
+            // Device lost (D2DERR_RECREATE_TARGET) — rebuild cleanly on next paint.
+            self.discard_render_target();
+        }
+    }
+
+    fn draw_pages(&mut self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
+        let (vleft, vtop, vw, vh) = self.viewport();
+        let dpi = self.dpi_scale;
+        let max_dim = unsafe { rt.GetMaximumBitmapSize() }.min(4096).max(512);
+        let dark = self.theme.is_dark;
+        let rotate = self.rotate;
+
+        unsafe {
+            rt.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: vleft,
+                    top: vtop,
+                    right: vleft + vw,
+                    bottom: vtop + vh,
+                },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
+
+        let vis_top = self.scroll_y - 24.0;
+        let vis_bot = self.scroll_y + vh + 24.0;
+        let first = self
+            .page_positions
+            .partition_point(|p| p.y + p.h < vis_top);
+
+        let positions_len = self.page_positions.len();
+        for idx in first..positions_len {
+            let p = self.page_positions[idx];
+            if p.y > vis_bot {
+                break;
+            }
+            let draw_x = vleft + p.x - self.scroll_x;
+            let draw_y = vtop + p.y - self.scroll_y;
+            let rect = D2D_RECT_F {
+                left: draw_x,
+                top: draw_y,
+                right: draw_x + p.w,
+                bottom: draw_y + p.h,
+            };
+
+            // Soft Windows 11 drop shadow
+            unsafe {
+                brush.SetColor(&d2d_color(self.theme.page_shadow));
+                rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: rect.left + 2.0,
+                        top: rect.top + 3.0,
+                        right: rect.right + 2.0,
+                        bottom: rect.bottom + 3.0,
+                    },
+                    brush,
+                );
+            }
+
+            // Compute exact native pixel size capped to max_dim (saves huge RAM at extreme zoom).
+            let mut pix_w = (p.w * dpi).round().max(1.0) as u32;
+            let mut pix_h = (p.h * dpi).round().max(1.0) as u32;
+            if pix_w > max_dim || pix_h > max_dim {
+                let s = (max_dim as f32 / pix_w.max(pix_h) as f32).min(1.0);
+                pix_w = ((pix_w as f32 * s).round() as u32).max(1);
+                pix_h = ((pix_h as f32 * s).round() as u32).max(1);
+            }
+
+            let key = PageCacheKey {
+                page_index: idx,
+                width: pix_w,
+                height: pix_h,
+                rotate,
+                dark_mode: dark,
+            };
+
+            let bitmap = if let Some(bmp) = self.cache.get_exact(key) {
+                Some(bmp)
+            } else if let Some(doc) = &self.doc {
+                let rendered = doc.render_page_bgrx(idx, pix_w, pix_h, rotate, dark);
+                if let Some(pixels) = rendered {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    let created = unsafe {
+                        rt.CreateBitmap(
+                            D2D_SIZE_U {
+                                width: pix_w,
+                                height: pix_h,
+                            },
+                            Some(pixels.as_ptr() as *const _),
+                            pix_w * 4,
+                            &props,
+                        )
+                        .ok()
+                    };
+                    // `pixels` drops right here — only GPU bitmap remains in cache!
+                    if let Some(bmp) = created {
+                        self.cache.insert(key, bmp.clone());
+                        Some(bmp)
+                    } else {
+                        self.cache.get_fallback(idx, rotate, dark)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(bmp) = bitmap {
+                unsafe {
+                    rt.DrawBitmap(
+                        &bmp,
+                        Some(&rect),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+            } else {
+                let paper = if dark { 0x1E1E22 } else { 0xFFFFFF };
+                unsafe {
+                    brush.SetColor(&d2d_color(crate::theme::Rgba::hex(paper)));
+                    rt.FillRectangle(&rect, brush);
+                }
+            }
+
+            // Hairline page border
+            unsafe {
+                brush.SetColor(&d2d_color(self.theme.page_border));
+                rt.DrawRectangle(&rect, brush, 1.0, None);
+            }
+
+            // Search match highlights
+            let page_size = self
+                .doc
+                .as_ref()
+                .and_then(|d| d.page_sizes.get(idx).copied())
+                .unwrap_or((612.0, 792.0));
+            for (mi, m) in self.search.matches.iter().enumerate() {
+                if m.page != idx {
+                    continue;
+                }
+                let is_active = self.search.active_idx == Some(mi);
+                let fill = if is_active {
+                    self.theme.match_active_fill
+                } else {
+                    self.theme.match_fill
+                };
+                for r in &m.rects {
+                    let (nx0, ny0, nx1, ny1) = r.to_norm(page_size.0, page_size.1, rotate);
+                    let hr = D2D_RECT_F {
+                        left: draw_x + nx0 * p.w - 1.0,
+                        top: draw_y + ny0 * p.h - 1.0,
+                        right: draw_x + nx1 * p.w + 1.0,
+                        bottom: draw_y + ny1 * p.h + 1.0,
+                    };
+                    unsafe {
+                        brush.SetColor(&d2d_color(fill));
+                        rt.FillRectangle(&hr, brush);
+                        if is_active {
+                            brush.SetColor(&d2d_color(self.theme.match_active_stroke));
+                            rt.DrawRectangle(&hr, brush, 1.4, None);
+                        }
+                    }
+                }
+            }
+
+            // Text selection highlights
+            if let Some(sel) = self.selection {
+                if sel.page == idx {
+                    let rects = self
+                        .doc
+                        .as_mut()
+                        .map(|d| d.selection_rects(idx, sel.anchor, sel.focus))
+                        .unwrap_or_default();
+                    unsafe {
+                        brush.SetColor(&d2d_color(self.theme.select_fill));
+                    }
+                    for r in rects {
+                        let (nx0, ny0, nx1, ny1) = r.to_norm(page_size.0, page_size.1, rotate);
+                        let sr = D2D_RECT_F {
+                            left: draw_x + nx0 * p.w,
+                            top: draw_y + ny0 * p.h,
+                            right: draw_x + nx1 * p.w,
+                            bottom: draw_y + ny1 * p.h,
+                        };
+                        unsafe { rt.FillRectangle(&sr, brush) };
+                    }
+                }
+            }
+        }
+
+        unsafe { rt.PopAxisAlignedClip() };
+    }
+
+    fn draw_empty_state(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
+        let (_, top, vw, vh) = self.viewport();
+        let cx = vw * 0.5;
+        let cy = top + vh * 0.5 - 40.0;
+
+        // Clean minimal RustyPDF document emblem
+        let doc_rect = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - 28.0,
+                top: cy - 68.0,
+                right: cx + 28.0,
+                bottom: cy - 2.0,
+            },
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        unsafe {
+            brush.SetColor(&d2d_color(crate::theme::Rgba {
+                r: self.theme.accent.r,
+                g: self.theme.accent.g,
+                b: self.theme.accent.b,
+                a: 0.14,
+            }));
+            rt.FillRoundedRectangle(&doc_rect, brush);
+            brush.SetColor(&d2d_color(self.theme.accent));
+            rt.DrawRoundedRectangle(&doc_rect, brush, 2.0, None);
+
+            // Stylized lines inside emblem
+            for (i, w) in [24.0f32, 32.0, 20.0].iter().enumerate() {
+                let ly = cy - 44.0 + i as f32 * 11.0;
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 16.0, y: ly },
+                    D2D_POINT_2F { x: cx - 16.0 + *w, y: ly },
+                    brush,
+                    2.2,
+                    self.stroke_style.as_ref(),
+                );
+            }
+
+            let title = to_wide("RustyPDF");
+            brush.SetColor(&d2d_color(self.theme.text));
+            rt.DrawText(
+                &title[..title.len() - 1],
+                &self.fmt_title,
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: cy + 6.0,
+                    right: vw,
+                    bottom: cy + 44.0,
+                },
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            let sub = to_wide("Drop a PDF here, or open a file to start reading");
+            brush.SetColor(&d2d_color(self.theme.text_muted));
+            rt.DrawText(
+                &sub[..sub.len() - 1],
+                &self.fmt_ui_center,
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: cy + 42.0,
+                    right: vw,
+                    bottom: cy + 66.0,
+                },
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            let btn = self.empty_open_button_rect();
+            let hovered = self.hovered_btn == Some(ToolBtn::EmptyOpen);
+            brush.SetColor(&d2d_color(if hovered {
+                self.theme.accent_hover
+            } else {
+                self.theme.accent
+            }));
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: btn.d2d(),
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                },
+                brush,
+            );
+            let label = to_wide("Open PDF");
+            brush.SetColor(&d2d_color(self.theme.accent_text));
+            rt.DrawText(
+                &label[..label.len() - 1],
+                &self.fmt_btn,
+                &btn.d2d(),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            let hints = to_wide("Ctrl+O Open   •   Ctrl+F Find   •   Ctrl+D Dark mode   •   Ctrl+P Print   •   F11 Fullscreen");
+            brush.SetColor(&d2d_color(self.theme.text_muted));
+            rt.DrawText(
+                &hints[..hints.len() - 1],
+                &self.fmt_ui_center,
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: btn.y + btn.h + 24.0,
+                    right: vw,
+                    bottom: btn.y + btn.h + 46.0,
+                },
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    fn draw_toolbar(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
+        let top_y = self.menubar_top();
+        let bot_y = top_y + TOOLBAR_HEIGHT;
+        let tb: ToolbarLayout = build_toolbar_layout(
+            self.win_w_dip,
+            top_y,
+            self.doc.is_some(),
+            self.sidebar_open,
+            self.doc.is_some() && self.fit_mode == FitMode::Width,
+            self.doc.is_some() && self.fit_mode == FitMode::Page,
+            self.find_open,
+            self.theme.is_dark,
+        );
+
+        unsafe {
+            brush.SetColor(&d2d_color(self.theme.toolbar_bg));
+            rt.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: top_y,
+                    right: self.win_w_dip,
+                    bottom: bot_y,
+                },
+                brush,
+            );
+            brush.SetColor(&d2d_color(self.theme.border));
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: 0.0,
+                    y: bot_y - 0.5,
+                },
+                D2D_POINT_2F {
+                    x: self.win_w_dip,
+                    y: bot_y - 0.5,
+                },
+                brush,
+                1.0,
+                None,
+            );
+
+            for sx in tb.sep_xs {
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: sx,
+                        y: top_y + 11.0,
+                    },
+                    D2D_POINT_2F {
+                        x: sx,
+                        y: bot_y - 11.0,
+                    },
+                    brush,
+                    1.0,
+                    None,
+                );
+            }
+        }
+
+        // Page input box frame + total count
+        unsafe {
+            brush.SetColor(&d2d_color(self.theme.input_bg));
+            let pb = D2D1_ROUNDED_RECT {
+                rect: tb.page_box,
+                radiusX: 4.0,
+                radiusY: 4.0,
+            };
+            rt.FillRoundedRectangle(&pb, brush);
+            brush.SetColor(&d2d_color(self.theme.border));
+            rt.DrawRoundedRectangle(&pb, brush, 1.0, None);
+            if self.doc.is_none() {
+                let dash = to_wide("—");
+                brush.SetColor(&d2d_color(self.theme.text_muted));
+                rt.DrawText(
+                    &dash[..dash.len() - 1],
+                    &self.fmt_ui_center,
+                    &tb.page_box,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            let total_text = match &self.doc {
+                Some(d) => format!("/ {}", d.page_count()),
+                None => "/ —".to_string(),
+            };
+            let w = to_wide(&total_text);
+            brush.SetColor(&d2d_color(self.theme.text_muted));
+            rt.DrawText(
+                &w[..w.len() - 1],
+                &self.fmt_ui,
+                &D2D_RECT_F {
+                    left: tb.page_total_x,
+                    top: top_y,
+                    right: tb.page_total_x + 48.0,
+                    bottom: bot_y,
+                },
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            let zoom_txt = if self.doc.is_some() {
+                format!("{}%", (self.zoom * 100.0).round() as i32)
+            } else {
+                "—".to_string()
+            };
+            let zw = to_wide(&zoom_txt);
+            brush.SetColor(&d2d_color(self.theme.text));
+            rt.DrawText(
+                &zw[..zw.len() - 1],
+                &self.fmt_ui_center,
+                &tb.zoom_label_rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        for btn in &tb.buttons {
+            let hovered = self.hovered_btn == Some(btn.id) && !btn.disabled;
+            if btn.active || hovered {
+                let bg = if btn.active {
+                    self.theme.btn_active
+                } else {
+                    self.theme.btn_hover
+                };
+                unsafe {
+                    brush.SetColor(&d2d_color(bg));
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: btn.d2d(),
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        brush,
+                    );
+                }
+            }
+            draw_icon(
+                rt,
+                &self.d2d_factory,
+                self.stroke_style.as_ref(),
+                brush,
+                btn.id,
+                btn,
+                &self.theme,
+            );
+        }
+    }
+
+    fn draw_sidebar(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
+        let top = self.toolbar_top();
+        let sw = SIDEBAR_WIDTH;
+        unsafe {
+            brush.SetColor(&d2d_color(self.theme.sidebar_bg));
+            rt.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top,
+                    right: sw,
+                    bottom: self.win_h_dip,
+                },
+                brush,
+            );
+            brush.SetColor(&d2d_color(self.theme.border));
+            rt.DrawLine(
+                D2D_POINT_2F { x: sw - 0.5, y: top },
+                D2D_POINT_2F {
+                    x: sw - 0.5,
+                    y: self.win_h_dip,
+                },
+                brush,
+                1.0,
+                None,
+            );
+
+            let hdr = to_wide("Contents");
+            brush.SetColor(&d2d_color(self.theme.text_muted));
+            rt.DrawText(
+                &hdr[..hdr.len() - 1],
+                &self.fmt_ui,
+                &D2D_RECT_F {
+                    left: 14.0,
+                    top: top + 6.0,
+                    right: sw - 12.0,
+                    bottom: top + 30.0,
+                },
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+            brush.SetColor(&d2d_color(self.theme.border));
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: 12.0,
+                    y: top + 33.5,
+                },
+                D2D_POINT_2F {
+                    x: sw - 12.0,
+                    y: top + 33.5,
+                },
+                brush,
+                1.0,
+                None,
+            );
+        }
+
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        if doc.bookmarks.is_empty() {
+            let empty = to_wide("No bookmarks in this PDF");
+            unsafe {
+                brush.SetColor(&d2d_color(self.theme.text_muted));
+                rt.DrawText(
+                    &empty[..empty.len() - 1],
+                    &self.fmt_ui_center,
+                    &D2D_RECT_F {
+                        left: 12.0,
+                        top: top + 48.0,
+                        right: sw - 12.0,
+                        bottom: top + 76.0,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            return;
+        }
+
+        unsafe {
+            rt.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: top + 34.0,
+                    right: sw - 1.0,
+                    bottom: self.win_h_dip,
+                },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
+
+        for (i, bm) in doc.bookmarks.iter().enumerate() {
+            let ry = top + 36.0 + i as f32 * BOOKMARK_ROW_H - self.sidebar_scroll;
+            if ry + BOOKMARK_ROW_H < top + 34.0 {
+                continue;
+            }
+            if ry > self.win_h_dip {
+                break;
+            }
+            let row_rect = D2D_RECT_F {
+                left: 6.0,
+                top: ry,
+                right: sw - 6.0,
+                bottom: ry + BOOKMARK_ROW_H,
+            };
+            let is_cur = bm.page_index == Some(self.current_page);
+            if self.hovered_bookmark == Some(i) || is_cur {
+                unsafe {
+                    brush.SetColor(&d2d_color(if is_cur {
+                        self.theme.btn_active
+                    } else {
+                        self.theme.btn_hover
+                    }));
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: row_rect,
+                            radiusX: 4.0,
+                            radiusY: 4.0,
+                        },
+                        brush,
+                    );
+                }
+            }
+
+            let indent = (bm.depth.min(6) as f32) * 14.0;
+            let title_w = to_wide(&bm.title);
+            unsafe {
+                brush.SetColor(&d2d_color(if is_cur {
+                    self.theme.accent
+                } else {
+                    self.theme.text
+                }));
+                rt.DrawText(
+                    &title_w[..title_w.len() - 1],
+                    &self.fmt_ui,
+                    &D2D_RECT_F {
+                        left: 12.0 + indent,
+                        top: ry,
+                        right: sw - 42.0,
+                        bottom: ry + BOOKMARK_ROW_H,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+                if let Some(p) = bm.page_index {
+                    let pn = to_wide(&format!("{}", p + 1));
+                    brush.SetColor(&d2d_color(self.theme.text_muted));
+                    rt.DrawText(
+                        &pn[..pn.len() - 1],
+                        &self.fmt_ui_small,
+                        &D2D_RECT_F {
+                            left: sw - 42.0,
+                            top: ry,
+                            right: sw - 12.0,
+                            bottom: ry + BOOKMARK_ROW_H,
+                        },
+                        brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+
+        unsafe { rt.PopAxisAlignedClip() };
+    }
+
+    fn draw_find_bar(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
+        let bar = find_bar_rect(self.win_w_dip, self.toolbar_top());
+        let btns = find_bar_buttons(bar);
+        unsafe {
+            brush.SetColor(&d2d_color(self.theme.page_shadow));
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: bar.left + 1.0,
+                        top: bar.top + 2.0,
+                        right: bar.right + 1.0,
+                        bottom: bar.bottom + 2.0,
+                    },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                brush,
+            );
+            brush.SetColor(&d2d_color(self.theme.find_bg));
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: bar,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                brush,
+            );
+            brush.SetColor(&d2d_color(self.theme.border));
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: bar,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                brush,
+                1.0,
+                None,
+            );
+
+            // Match counter
+            let counter = if self.search.query.is_empty() {
+                String::new()
+            } else if self.search.matches.is_empty() {
+                if self.search.in_progress {
+                    "...".to_string()
+                } else {
+                    "0 / 0".to_string()
+                }
+            } else {
+                let cur = self.search.active_idx.map_or(0, |i| i + 1);
+                format!(
+                    "{cur}/{}{}",
+                    self.search.matches.len(),
+                    if self.search.in_progress { "+" } else { "" }
+                )
+            };
+            if !counter.is_empty() {
+                let cw = to_wide(&counter);
+                brush.SetColor(&d2d_color(self.theme.text_muted));
+                rt.DrawText(
+                    &cw[..cw.len() - 1],
+                    &self.fmt_ui_small,
+                    &D2D_RECT_F {
+                        left: btns[0].x - 62.0,
+                        top: bar.top,
+                        right: btns[0].x - 6.0,
+                        bottom: bar.bottom,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        for btn in &btns {
+            if self.hovered_btn == Some(btn.id) {
+                unsafe {
+                    brush.SetColor(&d2d_color(self.theme.btn_hover));
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: btn.d2d(),
+                            radiusX: 4.0,
+                            radiusY: 4.0,
+                        },
+                        brush,
+                    );
+                }
+            }
+            draw_icon(
+                rt,
+                &self.d2d_factory,
+                self.stroke_style.as_ref(),
+                brush,
+                btn.id,
+                btn,
+                &self.theme,
+            );
+        }
+    }
+
+    fn draw_toast(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, msg: &str) {
+        let tw = (msg.len() as f32 * 7.5 + 32.0).clamp(110.0, 280.0);
+        let th = 32.0;
+        let (vleft, _, vw, _) = self.viewport();
+        let x = vleft + (vw - tw) * 0.5;
+        let y = self.win_h_dip - th - 22.0;
+        let rect = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + tw,
+            bottom: y + th,
+        };
+        unsafe {
+            brush.SetColor(&d2d_color(self.theme.toast_bg));
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 16.0,
+                    radiusY: 16.0,
+                },
+                brush,
+            );
+            let w = to_wide(msg);
+            brush.SetColor(&d2d_color(self.theme.toast_text));
+            rt.DrawText(
+                &w[..w.len() - 1],
+                &self.fmt_ui_center,
+                &rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn handle_message(
+        &mut self,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> (Option<LRESULT>, Option<DeferredAction>) {
+        match msg {
+            WM_ERASEBKGND => (Some(LRESULT(1)), None),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                unsafe {
+                    let _ = BeginPaint(self.hwnd, &mut ps);
+                }
+                self.render();
+                unsafe {
+                    let _ = EndPaint(self.hwnd, &ps);
+                }
+                (Some(LRESULT(0)), None)
+            }
+            WM_SIZE => {
+                self.update_size();
+                self.invalidate();
+                (Some(LRESULT(0)), None)
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as f32;
+                self.dpi_scale = (new_dpi / 96.0).max(1.0);
+                unsafe {
+                    let new_font = Self::create_edit_font(self.dpi_scale);
+                    if !new_font.is_invalid() && !new_font.0.is_null() {
+                        if !self.edit_font.0.is_null() {
+                            let _ = DeleteObject(HGDIOBJ(self.edit_font.0));
+                        }
+                        self.edit_font = new_font;
+                        SendMessageW(
+                            self.page_edit,
+                            WM_SETFONT,
+                            Some(WPARAM(self.edit_font.0 as usize)),
+                            Some(LPARAM(1)),
+                        );
+                        SendMessageW(
+                            self.find_edit,
+                            WM_SETFONT,
+                            Some(WPARAM(self.edit_font.0 as usize)),
+                            Some(LPARAM(1)),
+                        );
+                    }
+                    let suggested = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER,
+                    );
+                }
+                if let Some(rt) = &self.rt {
+                    unsafe { rt.SetDpi(self.dpi_scale * 96.0, self.dpi_scale * 96.0) };
+                }
+                self.cache.clear();
+                self.update_size();
+                self.invalidate();
+                (Some(LRESULT(0)), None)
+            }
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(wparam.0 as *mut _);
+                unsafe {
+                    SetTextColor(hdc, COLORREF(self.theme.input_text_hex_bgr()));
+                    SetBkColor(hdc, COLORREF(self.theme.input_bg_hex_bgr()));
+                }
+                (Some(LRESULT(self.edit_bg_brush.0 as isize)), None)
+            }
+            WM_MEASUREITEM => {
+                let mis = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
+                if mis.CtlType.0 == 1 {
+                    // ODT_MENU
+                    measure_menu_item(mis, self.dpi_scale, &self.config.recent);
+                    return (Some(LRESULT(1)), None);
+                }
+                (None, None)
+            }
+            WM_DRAWITEM => {
+                let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+                if dis.CtlType.0 == 1 {
+                    // ODT_MENU
+                    draw_menu_item(dis, &self.theme, self.edit_font, self.dpi_scale, &self.config.recent);
+                    return (Some(LRESULT(1)), None);
+                }
+                (None, None)
+            }
+            WM_CONTEXTMENU => {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if sx != -1 && sy != -1 {
+                    return (Some(LRESULT(0)), Some(DeferredAction::ContextMenu(sx, sy)));
+                }
+                (None, None)
+            }
+            WM_SYSKEYDOWN => {
+                let vk = wparam.0 as u32;
+                if !self.fullscreen {
+                    if let Some(idx) = TOP_MENUS.iter().position(|m| m.alt_vk == vk) {
+                        return (Some(LRESULT(0)), Some(DeferredAction::OpenMenu(idx)));
+                    }
+                }
+                (None, None)
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xFFFF;
+                let code = (wparam.0 >> 16) & 0xFFFF;
+                if id == ID_FIND_EDIT && code == 0x0300 {
+                    // EN_CHANGE: live incremental search while typing!
+                    if self.find_open {
+                        let len = unsafe { GetWindowTextLengthW(self.find_edit) };
+                        if len == 0 {
+                            self.search.clear();
+                            self.invalidate();
+                        } else {
+                            let mut buf = vec![0u16; len as usize + 1];
+                            let copied = unsafe { GetWindowTextW(self.find_edit, &mut buf) };
+                            let q = String::from_utf16_lossy(&buf[..copied as usize]);
+                            if q != self.search.query {
+                                self.search.start(&q);
+                                let gen = self.search.generation;
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(self.hwnd),
+                                        WM_APP_SEARCH_STEP,
+                                        WPARAM(gen as usize),
+                                        LPARAM(0),
+                                    );
+                                }
+                                self.invalidate();
+                            }
+                        }
+                    }
+                    return (Some(LRESULT(0)), None);
+                }
+                // Menu bar commands (code == 0)
+                if code == 0 {
+                    let deferred = match id {
+                        IDM_OPEN => self.handle_action(ToolBtn::Open),
+                        IDM_RELOAD => self.reload_action(),
+                        IDM_CLOSE => {
+                            self.close_document();
+                            None
+                        }
+                        IDM_PROPERTIES => {
+                            if self.doc.is_some() {
+                                Some(DeferredAction::Properties)
+                            } else {
+                                None
+                            }
+                        }
+                        IDM_PRINT => self.handle_action(ToolBtn::Print),
+                        IDM_EXIT => {
+                            unsafe { PostQuitMessage(0) };
+                            None
+                        }
+                        IDM_RECENT_CLEAR => {
+                            self.config.clear_recent();
+                            self.config.save_if_dirty();
+                            self.show_toast("Cleared recent files");
+                            None
+                        }
+                        i if (IDM_RECENT_BASE..IDM_RECENT_END).contains(&i) => self
+                            .config
+                            .recent
+                            .get(i - IDM_RECENT_BASE)
+                            .map(|e| DeferredAction::OpenPath(e.path.clone())),
+                        IDM_COPY => {
+                            self.copy_selection();
+                            None
+                        }
+                        IDM_SELECT_ALL => {
+                            self.select_all_on_page();
+                            None
+                        }
+                        IDM_FIND => {
+                            self.open_find();
+                            None
+                        }
+                        IDM_FIND_NEXT => {
+                            self.step_search_match(1);
+                            None
+                        }
+                        IDM_FIND_PREV => {
+                            self.step_search_match(-1);
+                            None
+                        }
+                        IDM_ZOOM_IN => {
+                            self.zoom_step(1, None);
+                            None
+                        }
+                        IDM_ZOOM_OUT => {
+                            self.zoom_step(-1, None);
+                            None
+                        }
+                        IDM_ACTUAL_SIZE => {
+                            self.set_zoom(1.0, None);
+                            None
+                        }
+                        IDM_FIT_WIDTH => {
+                            self.set_fit_mode(FitMode::Width);
+                            None
+                        }
+                        IDM_FIT_PAGE => {
+                            self.set_fit_mode(FitMode::Page);
+                            None
+                        }
+                        IDM_ROTATE_CW => {
+                            self.rotate_cw();
+                            None
+                        }
+                        IDM_ROTATE_CCW => {
+                            self.rotate_ccw();
+                            None
+                        }
+                        IDM_SIDEBAR => {
+                            self.toggle_sidebar();
+                            None
+                        }
+                        IDM_DARK_MODE => {
+                            self.toggle_theme();
+                            None
+                        }
+                        IDM_FULLSCREEN => {
+                            self.toggle_fullscreen();
+                            None
+                        }
+                        IDM_PREV_PAGE => self.handle_action(ToolBtn::PrevPage),
+                        IDM_NEXT_PAGE => self.handle_action(ToolBtn::NextPage),
+                        IDM_FIRST_PAGE => {
+                            if self.doc.is_some() {
+                                self.jump_to_page(0);
+                            }
+                            None
+                        }
+                        IDM_LAST_PAGE => {
+                            if let Some(d) = &self.doc {
+                                if d.page_count() > 0 {
+                                    self.jump_to_page(d.page_count() - 1);
+                                }
+                            }
+                            None
+                        }
+                        IDM_SHORTCUTS => Some(DeferredAction::Shortcuts),
+                        IDM_ABOUT => Some(DeferredAction::About),
+                        _ => return (None, None),
+                    };
+                    return (Some(LRESULT(0)), deferred);
+                }
+                (None, None)
+            }
+            WM_APP_SEARCH_STEP => {
+                self.run_search_step(wparam.0);
+                (Some(LRESULT(0)), None)
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_TOAST {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_TOAST);
+                    }
+                    self.toast = None;
+                    self.invalidate();
+                }
+                (Some(LRESULT(0)), None)
+            }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wparam.0 as *mut _);
+                let len = unsafe { DragQueryFileW(hdrop, 0, None) };
+                let deferred = if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    unsafe { DragQueryFileW(hdrop, 0, Some(&mut buf)) };
+                    let p = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+                    unsafe { DragFinish(hdrop) };
+                    Some(DeferredAction::OpenPath(p))
+                } else {
+                    unsafe { DragFinish(hdrop) };
+                    None
+                };
+                (Some(LRESULT(0)), deferred)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as i16) as f32;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+
+                let mut pt = windows::Win32::Foundation::POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
+                }
+                let mx = pt.x as f32 / self.dpi_scale;
+                let my = pt.y as f32 / self.dpi_scale;
+
+                if ctrl && self.doc.is_some() {
+                    let factor = 1.12f32.powf(delta / 120.0);
+                    self.set_zoom(self.zoom * factor, Some(my));
+                } else if self.sidebar_w() > 0.0 && mx < self.sidebar_w() && my > self.toolbar_top()
+                {
+                    let bm_count = self.doc.as_ref().map_or(0, |d| d.bookmarks.len());
+                    let total_bm_h = bm_count as f32 * BOOKMARK_ROW_H + 16.0;
+                    let max_s = (total_bm_h - (self.win_h_dip - self.toolbar_top() - 34.0)).max(0.0);
+                    self.sidebar_scroll =
+                        (self.sidebar_scroll - (delta / 120.0) * 60.0).clamp(0.0, max_s);
+                    self.invalidate();
+                } else if shift {
+                    self.scroll_x -= (delta / 120.0) * 72.0;
+                    self.clamp_scroll();
+                    self.invalidate();
+                } else {
+                    self.scroll_y -= (delta / 120.0) * 84.0;
+                    self.clamp_scroll();
+                    self.update_scrollbar();
+                    self.invalidate();
+                }
+                (Some(LRESULT(0)), None)
+            }
+            WM_MOUSEHWHEEL => {
+                let delta = ((wparam.0 >> 16) as i16) as f32;
+                self.scroll_x += (delta / 120.0) * 60.0;
+                self.clamp_scroll();
+                self.invalidate();
+                (Some(LRESULT(0)), None)
+            }
+            WM_VSCROLL => {
+                let action = (wparam.0 & 0xFFFF) as u32;
+                let (_, _, _, vh) = self.viewport();
+                let mut si = SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_ALL,
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = GetScrollInfo(self.hwnd, SB_VERT, &mut si);
+                }
+                let scale = self.scroll_scale().max(0.0001);
+                match action {
+                    0 => self.scroll_y -= 48.0,                     // SB_LINEUP
+                    1 => self.scroll_y += 48.0,                     // SB_LINEDOWN
+                    2 => self.scroll_y -= vh * 0.9,                 // SB_PAGEUP
+                    3 => self.scroll_y += vh * 0.9,                 // SB_PAGEDOWN
+                    4 | 5 => self.scroll_y = si.nTrackPos as f32 / scale, // THUMBPOSITION/TRACK
+                    6 => self.scroll_y = 0.0,                       // SB_TOP
+                    7 => self.scroll_y = self.doc_total_h,          // SB_BOTTOM
+                    _ => {}
+                }
+                self.clamp_scroll();
+                self.update_scrollbar();
+                self.invalidate();
+                (Some(LRESULT(0)), None)
+            }
+            WM_HSCROLL => (Some(LRESULT(0)), None),
+            WM_MOUSEMOVE => {
+                if !self.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    self.tracking_mouse = true;
+                }
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
+
+                if self.selecting {
+                    if let Some((page, nx, ny)) = self.point_to_page_norm(mx, my) {
+                        let rotate = self.rotate;
+                        if let Some(doc) = self.doc.as_mut() {
+                            if let Some(ci) = doc.char_index_at_norm(page, nx, ny, rotate, 8.0) {
+                                if let Some(sel) = &mut self.selection {
+                                    if sel.page == page && sel.focus != ci {
+                                        sel.focus = ci;
+                                        self.invalidate();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return (Some(LRESULT(0)), None);
+                }
+
+                let new_menu = if !self.fullscreen {
+                    hit_test_menu_bar(mx, my)
+                } else {
+                    None
+                };
+                let new_btn = self.hit_test_button(mx, my);
+                let new_bm = self.hit_test_bookmark(mx, my);
+                let changed = new_menu != self.hovered_menu
+                    || new_btn != self.hovered_btn
+                    || new_bm != self.hovered_bookmark;
+                self.hovered_menu = new_menu;
+                self.hovered_btn = new_btn;
+                self.hovered_bookmark = new_bm;
+
+                self.cursor_kind = if new_menu.is_some() || new_btn.is_some() || new_bm.is_some() {
+                    CursorKind::Hand
+                } else if self.hit_test_link(mx, my).is_some() {
+                    CursorKind::Hand
+                } else if self.point_to_page_norm(mx, my).is_some() {
+                    CursorKind::IBeam
+                } else {
+                    CursorKind::Arrow
+                };
+
+                if changed {
+                    self.invalidate();
+                }
+                (Some(LRESULT(0)), None)
+            }
+            WM_MOUSELEAVE => {
+                self.tracking_mouse = false;
+                if self.hovered_menu.is_some()
+                    || self.hovered_btn.is_some()
+                    || self.hovered_bookmark.is_some()
+                {
+                    self.hovered_menu = None;
+                    self.hovered_btn = None;
+                    self.hovered_bookmark = None;
+                    self.invalidate();
+                }
+                (Some(LRESULT(0)), None)
+            }
+            WM_SETCURSOR => {
+                let hit = (lparam.0 & 0xFFFF) as u32;
+                if hit == 1 {
+                    // HTCLIENT
+                    let id = match self.cursor_kind {
+                        CursorKind::Hand => IDC_HAND,
+                        CursorKind::IBeam => IDC_IBEAM,
+                        CursorKind::Arrow => IDC_ARROW,
+                    };
+                    if let Ok(cur) = unsafe { LoadCursorW(None, id) } {
+                        unsafe {
+                            SetCursor(Some(cur));
+                        }
+                    }
+                    return (Some(LRESULT(1)), None);
+                }
+                (None, None)
+            }
+            WM_LBUTTONDOWN => {
+                unsafe {
+                    let _ = SetFocus(Some(self.hwnd));
+                }
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
+
+                if !self.fullscreen {
+                    if let Some(mi) = hit_test_menu_bar(mx, my) {
+                        return (Some(LRESULT(0)), Some(DeferredAction::OpenMenu(mi)));
+                    }
+                }
+                if let Some(btn) = self.hit_test_button(mx, my) {
+                    let d = self.handle_action(btn);
+                    return (Some(LRESULT(0)), d);
+                }
+                if let Some(bi) = self.hit_test_bookmark(mx, my) {
+                    if let Some(page) = self
+                        .doc
+                        .as_ref()
+                        .and_then(|d| d.bookmarks.get(bi))
+                        .and_then(|b| b.page_index)
+                    {
+                        self.jump_to_page(page);
+                    }
+                    return (Some(LRESULT(0)), None);
+                }
+
+                // Start possible link click or text selection
+                self.drag_start = Some((mx, my));
+                if let Some((page, nx, ny)) = self.point_to_page_norm(mx, my) {
+                    let rotate = self.rotate;
+                    let ci = self
+                        .doc
+                        .as_mut()
+                        .and_then(|d| d.char_index_at_norm(page, nx, ny, rotate, 6.0));
+                    if let Some(ci) = ci {
+                        self.selection = Some(TextSelection {
+                            page,
+                            anchor: ci,
+                            focus: ci,
+                        });
+                        self.selecting = true;
+                        unsafe { SetCapture(self.hwnd) };
+                    } else {
+                        self.selection = None;
+                    }
+                    self.invalidate();
+                } else if self.selection.is_some() {
+                    self.selection = None;
+                    self.invalidate();
+                }
+                (Some(LRESULT(0)), None)
+            }
+            WM_LBUTTONUP => {
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                let was_click = self
+                    .drag_start
+                    .map(|(sx, sy)| (mx - sx).abs() < 4.0 && (my - sy).abs() < 4.0)
+                    .unwrap_or(false);
+                self.drag_start = None;
+
+                if self.selecting {
+                    self.selecting = false;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                if was_click {
+                    if let Some(target) = self.hit_test_link(mx, my) {
+                        self.selection = None;
+                        match target {
+                            LinkTarget::Page(p) => self.jump_to_page(p),
+                            LinkTarget::Uri(u) => Self::open_uri(&u),
+                        }
+                    } else {
+                        self.selection = None;
+                        self.invalidate();
+                    }
+                }
+                (Some(LRESULT(0)), None)
+            }
+            WM_LBUTTONDBLCLK => {
+                let mx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                if let Some((page, nx, ny)) = self.point_to_page_norm(mx, my) {
+                    let rotate = self.rotate;
+                    if let Some(doc) = self.doc.as_mut() {
+                        if let Some(ci) = doc.char_index_at_norm(page, nx, ny, rotate, 6.0) {
+                            if let Some((lo, hi)) = doc.word_bounds(page, ci) {
+                                self.selection = Some(TextSelection {
+                                    page,
+                                    anchor: lo,
+                                    focus: hi,
+                                });
+                                self.invalidate();
+                            }
+                        }
+                    }
+                }
+                (Some(LRESULT(0)), None)
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u32;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                let (_, _, _, vh) = self.viewport();
+
+                let deferred = match vk {
+                    0x4F if ctrl => self.handle_action(ToolBtn::Open),       // Ctrl+O
+                    0x57 if ctrl => {
+                        // Ctrl+W Close document
+                        self.close_document();
+                        None
+                    }
+                    0x41 if ctrl => {
+                        // Ctrl+A Select all on current page
+                        self.select_all_on_page();
+                        None
+                    }
+                    0x46 if ctrl => {
+                        self.open_find();
+                        None
+                    }
+                    0x43 if ctrl => {
+                        self.copy_selection();
+                        None
+                    }
+                    0x44 if ctrl => {
+                        self.toggle_theme();
+                        None
+                    }
+                    0x42 if ctrl => {
+                        self.toggle_sidebar();
+                        None
+                    }
+                    0x50 if ctrl => self.handle_action(ToolBtn::Print),      // Ctrl+P
+                    0x52 if ctrl && shift => {
+                        self.rotate_cw();
+                        None
+                    }
+                    0x4C if ctrl && shift => {
+                        self.rotate_ccw();
+                        None
+                    }
+                    0x52 if ctrl => self.reload_action(),                    // Ctrl+R
+                    0x74 => self.reload_action(),                            // F5
+                    0x7A => {
+                        self.toggle_fullscreen();
+                        None
+                    }
+                    0x72 => {
+                        self.step_search_match(if shift { -1 } else { 1 });
+                        None
+                    }
+                    0xBB | 0x6B if ctrl => {
+                        self.zoom_step(1, None);
+                        None
+                    }
+                    0xBD | 0x6D if ctrl => {
+                        self.zoom_step(-1, None);
+                        None
+                    }
+                    0x30 | 0x60 if ctrl => {
+                        self.set_fit_mode(FitMode::Page);
+                        None
+                    }
+                    0x31 | 0x61 if ctrl => {
+                        self.set_fit_mode(FitMode::Width);
+                        None
+                    }
+                    0x32 | 0x62 if ctrl => {
+                        self.set_zoom(1.0, None);
+                        None
+                    }
+                    0x1B => {
+                        if self.find_open {
+                            self.close_find();
+                        } else if self.fullscreen {
+                            self.toggle_fullscreen();
+                        } else if self.selection.is_some() {
+                            self.selection = None;
+                            self.invalidate();
+                        }
+                        None
+                    }
+                    0x26 => {
+                        self.scroll_y -= 64.0;
+                        self.clamp_scroll();
+                        self.update_scrollbar();
+                        self.invalidate();
+                        None
+                    }
+                    0x28 => {
+                        self.scroll_y += 64.0;
+                        self.clamp_scroll();
+                        self.update_scrollbar();
+                        self.invalidate();
+                        None
+                    }
+                    0x25 => {
+                        self.scroll_x -= 64.0;
+                        self.clamp_scroll();
+                        self.invalidate();
+                        None
+                    }
+                    0x27 => {
+                        self.scroll_x += 64.0;
+                        self.clamp_scroll();
+                        self.invalidate();
+                        None
+                    }
+                    0x21 => {
+                        self.scroll_y -= vh * 0.9;
+                        self.clamp_scroll();
+                        self.update_scrollbar();
+                        self.invalidate();
+                        None
+                    }
+                    0x22 | 0x20 => {
+                        let delta = if vk == 0x20 && shift { -vh * 0.9 } else { vh * 0.9 };
+                        self.scroll_y += delta;
+                        self.clamp_scroll();
+                        self.update_scrollbar();
+                        self.invalidate();
+                        None
+                    }
+                    0x24 => {
+                        self.scroll_y = 0.0;
+                        self.clamp_scroll();
+                        self.update_scrollbar();
+                        self.invalidate();
+                        None
+                    }
+                    0x23 => {
+                        self.scroll_y = self.doc_total_h;
+                        self.clamp_scroll();
+                        self.update_scrollbar();
+                        self.invalidate();
+                        None
+                    }
+                    _ => return (None, None),
+                };
+                (Some(LRESULT(0)), deferred)
+            }
+            WM_DESTROY => {
+                if let Some(doc) = &self.doc {
+                    self.config.update_last_page(&doc.path, self.current_page);
+                }
+                self.config.save_if_dirty();
+                self.cache.clear();
+                self.doc = None;
+                unsafe {
+                    if !self.page_edit.0.is_null() {
+                        SetWindowLongPtrW(self.page_edit, GWLP_USERDATA, 0);
+                        if let Some(p) = self.orig_page_edit_proc {
+                            SetWindowLongPtrW(self.page_edit, GWLP_WNDPROC, p as *const () as isize);
+                        }
+                    }
+                    if !self.find_edit.0.is_null() {
+                        SetWindowLongPtrW(self.find_edit, GWLP_USERDATA, 0);
+                        if let Some(p) = self.orig_find_edit_proc {
+                            SetWindowLongPtrW(self.find_edit, GWLP_WNDPROC, p as *const () as isize);
+                        }
+                    }
+                    if !self.edit_font.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(self.edit_font.0));
+                    }
+                    if !self.edit_bg_brush.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(self.edit_bg_brush.0));
+                    }
+                    PostQuitMessage(0);
+                }
+                (Some(LRESULT(0)), None)
+            }
+            _ => (None, None),
+        }
+    }
+}
+
+impl Theme {
+    fn input_bg_hex_bgr(&self) -> u32 {
+        let h = self.input_bg_hex;
+        ((h & 0xFF) << 16) | (h & 0xFF00) | ((h >> 16) & 0xFF)
+    }
+
+    fn input_text_hex_bgr(&self) -> u32 {
+        let h = self.input_text_hex;
+        ((h & 0xFF) << 16) | (h & 0xFF00) | ((h >> 16) & 0xFF)
+    }
+}
+
+/// Subclass proc for the page-jump edit box: handles Enter to jump, Esc to cancel, Ctrl+A.
+unsafe extern "system" fn page_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig = ORIG_PAGE_EDIT_PROC.get();
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+    if !ptr.is_null() {
+        let cell = &*ptr;
+        if msg == WM_KEYDOWN {
+            if wparam.0 == 0x41 && GetKeyState(VK_CONTROL.0 as i32) < 0 {
+                SendMessageW(hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1))); // EM_SETSEL
+                return LRESULT(0);
+            } else if wparam.0 == 0x0D {
+                let len = GetWindowTextLengthW(hwnd);
+                let parsed = if len > 0 {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let n = GetWindowTextW(hwnd, &mut buf);
+                    let s = String::from_utf16_lossy(&buf[..n as usize]);
+                    s.trim().parse::<usize>().ok().filter(|&p| p >= 1)
+                } else {
+                    None
+                };
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    if let Some(page_num) = parsed {
+                        app.jump_to_page(page_num - 1);
+                    }
+                    let main_hwnd = app.hwnd;
+                    drop(app);
+                    let _ = SetFocus(Some(main_hwnd));
+                }
+                return LRESULT(0);
+            } else if wparam.0 == 0x1B {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.sync_page_edit();
+                    let main_hwnd = app.hwnd;
+                    drop(app);
+                    let _ = SetFocus(Some(main_hwnd));
+                }
+                return LRESULT(0);
+            }
+        } else if msg == WM_CHAR && (wparam.0 == 0x0D || wparam.0 == 0x1B || wparam.0 == 0x01) {
+            return LRESULT(0); // Suppress ding beep
+        } else if msg == WM_KILLFOCUS {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                if !app.syncing_page_edit {
+                    app.sync_page_edit();
+                }
+            }
+        }
+        return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Subclass proc for the Find bar edit box: Enter/Shift+Enter cycles matches, Esc closes, Ctrl+A.
+unsafe extern "system" fn find_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig = ORIG_FIND_EDIT_PROC.get();
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+    if !ptr.is_null() {
+        let cell = &*ptr;
+        if msg == WM_KEYDOWN {
+            if wparam.0 == 0x41 && GetKeyState(VK_CONTROL.0 as i32) < 0 {
+                SendMessageW(hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1))); // EM_SETSEL
+                return LRESULT(0);
+            } else if wparam.0 == 0x0D {
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    if app.search.matches.is_empty() && !app.search.in_progress {
+                        app.trigger_search();
+                    } else {
+                        app.step_search_match(if shift { -1 } else { 1 });
+                    }
+                }
+                return LRESULT(0);
+            } else if wparam.0 == 0x1B {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.close_find();
+                }
+                return LRESULT(0);
+            } else if wparam.0 == 0x72 {
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.step_search_match(if shift { -1 } else { 1 });
+                }
+                return LRESULT(0);
+            }
+        } else if msg == WM_CHAR && (wparam.0 == 0x0D || wparam.0 == 0x1B || wparam.0 == 0x01) {
+            return LRESULT(0); // Suppress ding beep
+        }
+        return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}

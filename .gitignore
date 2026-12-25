@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+*.pdb
+
+# Prebuilt PDFium binary (download from bblanchon/pdfium-binaries; see README.md)
+/pdfium.dll
+*.dll
+
+# Temporary / editor files
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
