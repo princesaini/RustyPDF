@@ -1,14 +1,16 @@
+use crate::assoc;
 use crate::cache::{PageBitmapCache, PageCacheKey, CACHE_BUDGET_BYTES};
 use crate::config::AppConfig;
 use crate::dialog::to_wide;
 use crate::document::{Document, LinkTarget, SearchMatch};
 use crate::menu::{
     draw_menu_bar, draw_menu_item, hit_test_menu_bar, measure_menu_item, MenuState, IDM_ABOUT,
-    IDM_ACTUAL_SIZE, IDM_CLOSE, IDM_COPY, IDM_DARK_MODE, IDM_EXIT, IDM_FIND, IDM_FIND_NEXT,
-    IDM_FIND_PREV, IDM_FIRST_PAGE, IDM_FIT_PAGE, IDM_FIT_WIDTH, IDM_FULLSCREEN, IDM_LAST_PAGE,
-    IDM_NEXT_PAGE, IDM_OPEN, IDM_PREV_PAGE, IDM_PRINT, IDM_PROPERTIES, IDM_RECENT_BASE,
-    IDM_RECENT_CLEAR, IDM_RECENT_END, IDM_RELOAD, IDM_ROTATE_CCW, IDM_ROTATE_CW, IDM_SELECT_ALL,
-    IDM_SHORTCUTS, IDM_SIDEBAR, IDM_ZOOM_IN, IDM_ZOOM_OUT, MENU_BAR_HEIGHT, TOP_MENUS,
+    IDM_ACTUAL_SIZE, IDM_CLOSE, IDM_COPY, IDM_COPY_IMAGE, IDM_DARK_MODE, IDM_EXIT, IDM_FIND,
+    IDM_FIND_NEXT, IDM_FIND_PREV, IDM_FIRST_PAGE, IDM_FIT_PAGE, IDM_FIT_WIDTH, IDM_FULLSCREEN,
+    IDM_LAST_PAGE, IDM_NEXT_PAGE, IDM_OPEN, IDM_OPEN_WITH, IDM_PREV_PAGE, IDM_PRINT,
+    IDM_PROPERTIES, IDM_RECENT_BASE, IDM_RECENT_CLEAR, IDM_RECENT_END, IDM_RELOAD, IDM_ROTATE_CCW,
+    IDM_ROTATE_CW, IDM_SELECT_ALL, IDM_SET_DEFAULT, IDM_SHORTCUTS, IDM_SIDEBAR, IDM_ZOOM_IN,
+    IDM_ZOOM_OUT, MENU_BAR_HEIGHT, TOP_MENUS,
 };
 use crate::theme::Theme;
 use crate::ui::{
@@ -57,7 +59,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, SetScrollInfo, WM_MOUSELEAVE,
 };
@@ -68,17 +70,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetScrollInfo,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetScrollInfo,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, SendMessageW, SetCursor, SetTimer,
     SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW, IDC_HAND, IDC_IBEAM, SB_VERT, SIF_ALL,
-    SCROLLINFO, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, WM_APP, WM_CHAR, WM_COMMAND,
-    WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES,
-    WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL, WINDOWPLACEMENT,
-    WINDOW_STYLE, WNDPROC, WS_CHILD, WS_VISIBLE,
+    SCROLLINFO, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, SW_SHOWMAXIMIZED, WM_APP, WM_CHAR,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_DROPFILES, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL,
+    WINDOWPLACEMENT, WINDOW_STYLE, WNDPROC, WS_CHILD, WS_VISIBLE,
 };
 
 // Documented uxtheme.dll export to match Win32 scrollbar theme with Light/Dark mode.
@@ -184,8 +186,10 @@ pub enum DeferredAction {
     ContextMenu(i32, i32),
     Properties,
     Print,
+    SetDefaultApp,
     About,
     Shortcuts,
+    ShowError(String, String),
 }
 
 pub struct App {
@@ -243,6 +247,7 @@ pub struct App {
     selection: Option<TextSelection>,
     selecting: bool,
     drag_start: Option<(f32, f32)>,
+    context_image: Option<(usize, f32, f32)>,
 
     fullscreen: bool,
     saved_placement: Option<WINDOWPLACEMENT>,
@@ -260,7 +265,7 @@ enum CursorKind {
 }
 
 impl App {
-    pub fn new(hwnd: HWND) -> Result<Box<Self>, String> {
+    pub fn new(hwnd: HWND, config: AppConfig) -> Result<Box<Self>, String> {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
         let dpi_scale = dpi / 96.0;
 
@@ -325,7 +330,6 @@ impl App {
         let fmt_title = make_fmt(26.0, true, 1)?;
         let fmt_btn = make_fmt(13.5, true, 1)?;
 
-        let config = AppConfig::load();
         let theme = Theme::for_mode(config.dark_mode);
         let edit_bg_brush = unsafe { CreateSolidBrush(COLORREF(theme.input_bg_hex_bgr())) };
         let edit_font = Self::create_edit_font(dpi_scale);
@@ -376,6 +380,7 @@ impl App {
             selection: None,
             selecting: false,
             drag_start: None,
+            context_image: None,
             fullscreen: false,
             saved_placement: None,
             saved_style: 0,
@@ -442,6 +447,107 @@ impl App {
 
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen
+    }
+
+    pub fn restore_window_mode(&mut self) {
+        if self.config.fullscreen {
+            // Preserve the configured normal/maximized placement so F11 exits cleanly.
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
+                if self.config.maximized {
+                    wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+                }
+                self.saved_placement = Some(wp);
+            }
+            self.enter_fullscreen();
+        }
+    }
+
+    fn enter_fullscreen(&mut self) {
+        if self.fullscreen {
+            return;
+        }
+        unsafe {
+            if self.saved_placement.is_none() {
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
+                    self.saved_placement = Some(wp);
+                }
+            }
+            let style = GetWindowLongPtrW(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+            ) as u32;
+            self.saved_style = style;
+            let fs_style = style & !(0x00C00000 | 0x00040000); // remove WS_CAPTION | WS_THICKFRAME
+            SetWindowLongPtrW(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                fs_style as isize,
+            );
+            let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                self.hwnd,
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+            );
+            let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+                cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right - mi.rcMonitor.left,
+                mi.rcMonitor.bottom - mi.rcMonitor.top,
+                SWP_FRAMECHANGED,
+            );
+            self.fullscreen = true;
+        }
+        self.save_window_state();
+        self.config.save_if_dirty();
+        self.update_size();
+        self.invalidate();
+    }
+
+    fn save_window_state(&mut self) {
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let got = if self.fullscreen {
+            if let Some(saved) = self.saved_placement {
+                wp = saved;
+                true
+            } else {
+                unsafe { GetWindowPlacement(self.hwnd, &mut wp).is_ok() }
+            }
+        } else {
+            unsafe { GetWindowPlacement(self.hwnd, &mut wp).is_ok() }
+        };
+
+        if got {
+            let r = wp.rcNormalPosition;
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            let rect = if w >= 320 && h >= 240 {
+                Some((r.left, r.top, w, h))
+            } else {
+                self.config.win_rect
+            };
+            let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+            self.config.set_window_state(rect, maximized, self.fullscreen);
+        } else {
+            self.config
+                .set_window_state(self.config.win_rect, self.config.maximized, self.fullscreen);
+        }
     }
 
     pub fn set_active_menu(&mut self, idx: Option<usize>) {
@@ -873,6 +979,7 @@ impl App {
         self.search.clear();
         self.selection = None;
         self.selecting = false;
+        self.context_image = None;
         self.sidebar_scroll = 0.0;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
@@ -938,6 +1045,7 @@ impl App {
         self.search.clear();
         self.selection = None;
         self.selecting = false;
+        self.context_image = None;
         self.find_open = false;
         self.sidebar_open = false;
         self.sidebar_scroll = 0.0;
@@ -1110,71 +1218,38 @@ impl App {
     }
 
     fn toggle_fullscreen(&mut self) {
+        if !self.fullscreen {
+            self.saved_placement = None;
+            self.enter_fullscreen();
+            return;
+        }
         unsafe {
-            if !self.fullscreen {
-                let mut wp = WINDOWPLACEMENT {
-                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                    ..Default::default()
-                };
-                if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
-                    self.saved_placement = Some(wp);
-                }
-                let style = GetWindowLongPtrW(
-                    self.hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-                ) as u32;
-                self.saved_style = style;
-                let fs_style = style & !(0x00C00000 | 0x00040000); // remove WS_CAPTION | WS_THICKFRAME
+            if self.saved_style != 0 {
                 SetWindowLongPtrW(
                     self.hwnd,
                     windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-                    fs_style as isize,
+                    self.saved_style as isize,
                 );
-                let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
-                    self.hwnd,
-                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
-                );
-                let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
-                    cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi);
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
-                    mi.rcMonitor.left,
-                    mi.rcMonitor.top,
-                    mi.rcMonitor.right - mi.rcMonitor.left,
-                    mi.rcMonitor.bottom - mi.rcMonitor.top,
-                    SWP_FRAMECHANGED,
-                );
-                self.fullscreen = true;
-            } else {
-                if self.saved_style != 0 {
-                    SetWindowLongPtrW(
-                        self.hwnd,
-                        windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-                        self.saved_style as isize,
-                    );
-                }
-                if let Some(wp) = self.saved_placement.take() {
-                    let _ = SetWindowPlacement(self.hwnd, &wp);
-                }
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                        | SWP_NOZORDER
-                        | SWP_FRAMECHANGED,
-                );
-                self.fullscreen = false;
             }
+            if let Some(wp) = self.saved_placement.take() {
+                let _ = SetWindowPlacement(self.hwnd, &wp);
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_FRAMECHANGED,
+            );
+            self.fullscreen = false;
         }
+        self.save_window_state();
+        self.config.save_if_dirty();
         self.update_size();
         self.invalidate();
     }
@@ -1421,6 +1496,95 @@ impl App {
         }
     }
 
+    fn copy_context_image(&mut self) {
+        let Some((page, nx, ny)) = self.context_image else {
+            return;
+        };
+        let rotate = self.rotate;
+        let extracted = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.extract_image_dib_at_norm(page, nx, ny, rotate));
+        let Some((w, h, pixels)) = extracted else {
+            self.show_toast("Could not copy image");
+            return;
+        };
+
+        // BITMAPINFOHEADER (40 bytes) for bottom-up 32-bit BI_RGB CF_DIB.
+        #[repr(C)]
+        struct BitmapInfoHeader {
+            bi_size: u32,
+            bi_width: i32,
+            bi_height: i32,
+            bi_planes: u16,
+            bi_bit_count: u16,
+            bi_compression: u32,
+            bi_size_image: u32,
+            bi_x_pels_per_meter: i32,
+            bi_y_pels_per_meter: i32,
+            bi_clr_used: u32,
+            bi_clr_important: u32,
+        }
+        let header_size = std::mem::size_of::<BitmapInfoHeader>();
+        let Some(total_bytes) = header_size.checked_add(pixels.len()) else {
+            return;
+        };
+        let header = BitmapInfoHeader {
+            bi_size: header_size as u32,
+            bi_width: w as i32,
+            bi_height: h as i32, // positive = bottom-up (widest app compatibility)
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0, // BI_RGB
+            bi_size_image: pixels.len() as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        };
+
+        let mut copied = false;
+        unsafe {
+            if OpenClipboard(Some(self.hwnd)).is_ok() {
+                let _ = EmptyClipboard();
+                if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
+                    let dst = GlobalLock(hmem) as *mut u8;
+                    if !dst.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            &header as *const BitmapInfoHeader as *const u8,
+                            dst,
+                            header_size,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            pixels.as_ptr(),
+                            dst.add(header_size),
+                            pixels.len(),
+                        );
+                        let _ = GlobalUnlock(hmem);
+                        if SetClipboardData(
+                            CF_DIB.0 as u32,
+                            Some(windows::Win32::Foundation::HANDLE(hmem.0)),
+                        )
+                        .is_ok()
+                        {
+                            copied = true;
+                        } else {
+                            let _ = GlobalFree(Some(hmem));
+                        }
+                    } else {
+                        let _ = GlobalFree(Some(hmem));
+                    }
+                }
+                let _ = CloseClipboard();
+            }
+        }
+        self.show_toast(if copied {
+            "Image copied to clipboard"
+        } else {
+            "Could not copy image"
+        });
+    }
+
     pub fn current_menu_state(&self) -> MenuState {
         let page_count = self.doc.as_ref().map_or(0, |d| d.page_count());
         MenuState {
@@ -1434,6 +1598,8 @@ impl App {
             sidebar_open: self.sidebar_open,
             dark_mode: self.theme.is_dark,
             fullscreen: self.fullscreen,
+            open_with_registered: assoc::is_registered(),
+            has_image: self.context_image.is_some(),
         }
     }
 
@@ -2452,6 +2618,21 @@ impl App {
                 let sx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 if sx != -1 && sy != -1 {
+                    let mut pt = windows::Win32::Foundation::POINT { x: sx, y: sy };
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
+                    }
+                    let mx = pt.x as f32 / self.dpi_scale;
+                    let my = pt.y as f32 / self.dpi_scale;
+                    self.context_image = self.point_to_page_norm(mx, my).and_then(|(p, nx, ny)| {
+                        let rotate = self.rotate;
+                        let hit = self
+                            .doc
+                            .as_ref()
+                            .map(|d| d.has_image_at_norm(p, nx, ny, rotate))
+                            .unwrap_or(false);
+                        if hit { Some((p, nx, ny)) } else { None }
+                    });
                     return (Some(LRESULT(0)), Some(DeferredAction::ContextMenu(sx, sy)));
                 }
                 (None, None)
@@ -2513,8 +2694,30 @@ impl App {
                             }
                         }
                         IDM_PRINT => self.handle_action(ToolBtn::Print),
+                        IDM_OPEN_WITH => {
+                            if assoc::is_registered() {
+                                assoc::unregister();
+                                self.show_toast("Removed from Open With menu");
+                                None
+                            } else {
+                                match assoc::register() {
+                                    Ok(()) => {
+                                        self.show_toast("Added to Open With menu");
+                                        None
+                                    }
+                                    Err(e) => Some(DeferredAction::ShowError(
+                                        "RustyPDF — Open With".to_string(),
+                                        e,
+                                    )),
+                                }
+                            }
+                        }
+                        IDM_SET_DEFAULT => Some(DeferredAction::SetDefaultApp),
                         IDM_EXIT => {
-                            unsafe { PostQuitMessage(0) };
+                            // DestroyWindow ensures WM_DESTROY runs and persists window/page state.
+                            unsafe {
+                                let _ = DestroyWindow(self.hwnd);
+                            }
                             None
                         }
                         IDM_RECENT_CLEAR => {
@@ -2528,6 +2731,10 @@ impl App {
                             .recent
                             .get(i - IDM_RECENT_BASE)
                             .map(|e| DeferredAction::OpenPath(e.path.clone())),
+                        IDM_COPY_IMAGE => {
+                            self.copy_context_image();
+                            None
+                        }
                         IDM_COPY => {
                             self.copy_selection();
                             None
@@ -3057,6 +3264,7 @@ impl App {
                 if let Some(doc) = &self.doc {
                     self.config.update_last_page(&doc.path, self.current_page);
                 }
+                self.save_window_state();
                 self.config.save_if_dirty();
                 self.cache.clear();
                 self.doc = None;

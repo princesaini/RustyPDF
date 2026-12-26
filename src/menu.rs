@@ -90,6 +90,8 @@ pub const IDM_EXIT: usize = 1004;
 pub const IDM_CLOSE: usize = 1005;
 pub const IDM_PROPERTIES: usize = 1006;
 pub const IDM_RECENT_SUBMENU: usize = 1007;
+pub const IDM_OPEN_WITH: usize = 1008;
+pub const IDM_SET_DEFAULT: usize = 1009;
 
 pub const IDM_RECENT_BASE: usize = 2000;
 pub const IDM_RECENT_END: usize = 2010;
@@ -101,6 +103,7 @@ pub const IDM_FIND: usize = 1102;
 pub const IDM_FIND_NEXT: usize = 1103;
 pub const IDM_FIND_PREV: usize = 1104;
 pub const IDM_SELECT_ALL: usize = 1105;
+pub const IDM_COPY_IMAGE: usize = 1106;
 
 pub const IDM_ZOOM_IN: usize = 1201;
 pub const IDM_ZOOM_OUT: usize = 1202;
@@ -143,6 +146,9 @@ const FILE_ITEMS: &[MenuItemSpec] = &[
     MenuItemSpec { id: IDM_PROPERTIES, label: "Properties...", shortcut: "" },
     MenuItemSpec { id: IDM_PRINT, label: "Print...", shortcut: "Ctrl+P" },
     SEP,
+    MenuItemSpec { id: IDM_OPEN_WITH, label: "Add to Open With Menu", shortcut: "" },
+    MenuItemSpec { id: IDM_SET_DEFAULT, label: "Set as Default PDF App...", shortcut: "" },
+    SEP,
     MenuItemSpec { id: IDM_EXIT, label: "Exit", shortcut: "Alt+F4" },
 ];
 
@@ -172,6 +178,7 @@ const VIEW_ITEMS: &[MenuItemSpec] = &[
 ];
 
 const CONTEXT_ITEMS: &[MenuItemSpec] = &[
+    MenuItemSpec { id: IDM_COPY_IMAGE, label: "Copy Image", shortcut: "" },
     MenuItemSpec { id: IDM_COPY, label: "Copy", shortcut: "Ctrl+C" },
     MenuItemSpec { id: IDM_SELECT_ALL, label: "Select All (Page)", shortcut: "Ctrl+A" },
     SEP,
@@ -224,6 +231,8 @@ pub struct MenuState {
     pub sidebar_open: bool,
     pub dark_mode: bool,
     pub fullscreen: bool,
+    pub open_with_registered: bool,
+    pub has_image: bool,
 }
 
 impl MenuState {
@@ -231,6 +240,8 @@ impl MenuState {
         match id {
             IDM_OPEN
             | IDM_RECENT_SUBMENU
+            | IDM_OPEN_WITH
+            | IDM_SET_DEFAULT
             | IDM_EXIT
             | IDM_DARK_MODE
             | IDM_FULLSCREEN
@@ -238,6 +249,7 @@ impl MenuState {
             | IDM_ABOUT => true,
             IDM_RECENT_EMPTY => false,
             IDM_COPY => self.has_selection,
+            IDM_COPY_IMAGE => self.has_image,
             IDM_FIND_NEXT | IDM_FIND_PREV => self.has_matches,
             IDM_PREV_PAGE | IDM_FIRST_PAGE => self.has_doc && self.can_prev,
             IDM_NEXT_PAGE | IDM_LAST_PAGE => self.has_doc && self.can_next,
@@ -252,6 +264,7 @@ impl MenuState {
             IDM_SIDEBAR => self.has_doc && self.sidebar_open,
             IDM_DARK_MODE => self.dark_mode,
             IDM_FULLSCREEN => self.fullscreen,
+            IDM_OPEN_WITH => self.open_with_registered,
             _ => false,
         }
     }
@@ -521,6 +534,9 @@ pub fn show_context_menu(
         let _ = SetMenuInfo(popup, &mi);
 
         for item in CONTEXT_ITEMS {
+            if item.id == IDM_COPY_IMAGE && !state.has_image {
+                continue;
+            }
             if item.id == 0 {
                 let _ = AppendMenuW(popup, MF_OWNERDRAW | MF_SEPARATOR, 0, None);
             } else {

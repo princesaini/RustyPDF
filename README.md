@@ -51,6 +51,10 @@ Measured on Windows 11 (`x64`, `1680×1225` high-DPI window, optimized release b
 - **Close Document (`Ctrl+W` / `File → Close`):** Saves last-read page, clears caches, and returns to the empty state.
 - **Document Properties (`File → Properties...`):** Displays Title, Author, Subject, Creator, Page Count, Page Size (`pt` and `in`), File Size, and Location.
 - **Print (`Ctrl+P`):** Native Windows print dialog rendering directly to the printer DC at full printer resolution with `FPDF_PRINTING`.
+- **Windows 11 "Open with" & Default Apps (no admin required):**
+  - `File → Add to Open With Menu` toggles per-user (`HKCU`) Explorer registration immediately via `SHChangeNotify(SHCNE_ASSOCCHANGED)`.
+  - `File → Set as Default PDF App...` registers RustyPDF's ProgID/Capabilities and opens Windows 11 **Settings → Default Apps** straight to RustyPDF.
+  - Also supports headless `--register` and `--unregister` CLI flags.
 
 ### Reading, Navigation & Layout
 - Continuous vertical scrolling with smooth wheel/trackpad scrolling, horizontal scrolling (`Shift+Wheel` / trackpad), and themed native scrollbar.
@@ -115,6 +119,10 @@ Keep `pdfium.dll` in the same folder as `RustyPDF.exe`:
 
 # Open a specific PDF
 .\target\release\RustyPDF.exe "C:\path\to\document.pdf"
+
+# Register / unregister Windows 11 "Open with" & Default Apps entries (per-user, no admin)
+.\target\release\RustyPDF.exe --register
+.\target\release\RustyPDF.exe --unregister
 ```
 
 You can also distribute a portable copy by placing just these two files together in any folder:
@@ -166,6 +174,7 @@ RustyPDF/
 └── src/
     ├── main.rs           # Entry point, DPI/COM init, window icon, RefCell<App> & DeferredAction dispatch
     ├── app.rs            # Main App state, WndProc, Direct2D rendering, zoom/scroll/search/selection/shortcuts
+    ├── assoc.rs          # Per-user (HKCU) Windows 11 "Open with" and Default Apps registration
     ├── pdfium.rs         # Thin, zero-dependency dynamic-loading FFI wrapper for PDFium
     ├── document.rs       # Document model, lazy text/link LRU caches, bookmarks, metadata, search
     ├── cache.rs          # Bounded 16 MB LRU Direct2D bitmap cache

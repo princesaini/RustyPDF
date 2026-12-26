@@ -17,8 +17,12 @@ pub type FPDF_BOOKMARK = *mut c_void;
 pub type FPDF_DEST = *mut c_void;
 pub type FPDF_ACTION = *mut c_void;
 pub type FPDF_LINK = *mut c_void;
+pub type FPDF_PAGEOBJECT = *mut c_void;
 pub type FPDF_BOOL = c_int;
 pub type FPDF_DWORD = c_ulong;
+
+pub const FPDF_PAGEOBJ_IMAGE: c_int = 3;
+pub const FPDF_PAGEOBJ_FORM: c_int = 5;
 
 pub const FPDF_ERR_SUCCESS: c_ulong = 0;
 pub const FPDF_ERR_FILE: c_ulong = 2;
@@ -30,8 +34,11 @@ pub const FPDF_ANNOT: c_int = 0x01;
 pub const FPDF_LCD_TEXT: c_int = 0x02;
 pub const FPDF_PRINTING: c_int = 0x800;
 
+pub const FPDF_BITMAP_GRAY: c_int = 1;
+pub const FPDF_BITMAP_BGR: c_int = 2;
 pub const FPDF_BITMAP_BGRX: c_int = 3;
 pub const FPDF_BITMAP_BGRA: c_int = 4;
+pub const FPDF_BITMAP_BGRA_PREMUL: c_int = 5;
 
 pub const PDFACTION_GOTO: c_ulong = 1;
 pub const PDFACTION_URI: c_ulong = 3;
@@ -154,6 +161,21 @@ pub struct PdfiumApi {
     pub link_get_action: unsafe extern "C" fn(FPDF_LINK) -> FPDF_ACTION,
     pub get_meta_text:
         unsafe extern "C" fn(FPDF_DOCUMENT, *const c_char, *mut c_void, c_ulong) -> c_ulong,
+    pub page_count_objects: unsafe extern "C" fn(FPDF_PAGE) -> c_int,
+    pub page_get_object: unsafe extern "C" fn(FPDF_PAGE, c_int) -> FPDF_PAGEOBJECT,
+    pub form_obj_count_objects: unsafe extern "C" fn(FPDF_PAGEOBJECT) -> c_int,
+    pub form_obj_get_object: unsafe extern "C" fn(FPDF_PAGEOBJECT, c_int) -> FPDF_PAGEOBJECT,
+    pub page_obj_get_type: unsafe extern "C" fn(FPDF_PAGEOBJECT) -> c_int,
+    pub page_obj_get_bounds:
+        unsafe extern "C" fn(FPDF_PAGEOBJECT, *mut f32, *mut f32, *mut f32, *mut f32) -> FPDF_BOOL,
+    pub image_obj_get_rendered_bitmap:
+        unsafe extern "C" fn(FPDF_DOCUMENT, FPDF_PAGE, FPDF_PAGEOBJECT) -> FPDF_BITMAP,
+    pub image_obj_get_bitmap: unsafe extern "C" fn(FPDF_PAGEOBJECT) -> FPDF_BITMAP,
+    pub bitmap_get_buffer: unsafe extern "C" fn(FPDF_BITMAP) -> *mut c_void,
+    pub bitmap_get_width: unsafe extern "C" fn(FPDF_BITMAP) -> c_int,
+    pub bitmap_get_height: unsafe extern "C" fn(FPDF_BITMAP) -> c_int,
+    pub bitmap_get_stride: unsafe extern "C" fn(FPDF_BITMAP) -> c_int,
+    pub bitmap_get_format: unsafe extern "C" fn(FPDF_BITMAP) -> c_int,
 }
 
 unsafe impl Send for PdfiumApi {}
@@ -257,6 +279,19 @@ impl PdfiumApi {
                 link_get_dest: Self::sym(module, "FPDFLink_GetDest")?,
                 link_get_action: Self::sym(module, "FPDFLink_GetAction")?,
                 get_meta_text: Self::sym(module, "FPDF_GetMetaText")?,
+                page_count_objects: Self::sym(module, "FPDFPage_CountObjects")?,
+                page_get_object: Self::sym(module, "FPDFPage_GetObject")?,
+                form_obj_count_objects: Self::sym(module, "FPDFFormObj_CountObjects")?,
+                form_obj_get_object: Self::sym(module, "FPDFFormObj_GetObject")?,
+                page_obj_get_type: Self::sym(module, "FPDFPageObj_GetType")?,
+                page_obj_get_bounds: Self::sym(module, "FPDFPageObj_GetBounds")?,
+                image_obj_get_rendered_bitmap: Self::sym(module, "FPDFImageObj_GetRenderedBitmap")?,
+                image_obj_get_bitmap: Self::sym(module, "FPDFImageObj_GetBitmap")?,
+                bitmap_get_buffer: Self::sym(module, "FPDFBitmap_GetBuffer")?,
+                bitmap_get_width: Self::sym(module, "FPDFBitmap_GetWidth")?,
+                bitmap_get_height: Self::sym(module, "FPDFBitmap_GetHeight")?,
+                bitmap_get_stride: Self::sym(module, "FPDFBitmap_GetStride")?,
+                bitmap_get_format: Self::sym(module, "FPDFBitmap_GetFormat")?,
             })
         })();
         match res {

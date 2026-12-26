@@ -14,6 +14,9 @@ pub struct RecentEntry {
 pub struct AppConfig {
     pub dark_mode: bool,
     pub recent: Vec<RecentEntry>,
+    pub win_rect: Option<(i32, i32, i32, i32)>, // (x, y, w, h) normal/restored rect
+    pub maximized: bool,
+    pub fullscreen: bool,
     dirty: bool,
 }
 
@@ -36,6 +39,22 @@ impl AppConfig {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("dark_mode=") {
                 cfg.dark_mode = v == "1" || v.eq_ignore_ascii_case("true");
+            } else if let Some(v) = line.strip_prefix("maximized=") {
+                cfg.maximized = v == "1" || v.eq_ignore_ascii_case("true");
+            } else if let Some(v) = line.strip_prefix("fullscreen=") {
+                cfg.fullscreen = v == "1" || v.eq_ignore_ascii_case("true");
+            } else if let Some(v) = line.strip_prefix("win_rect=") {
+                let mut parts = v.split(',');
+                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                    parts.next().and_then(|s| s.parse::<i32>().ok()),
+                    parts.next().and_then(|s| s.parse::<i32>().ok()),
+                    parts.next().and_then(|s| s.parse::<i32>().ok()),
+                    parts.next().and_then(|s| s.parse::<i32>().ok()),
+                ) {
+                    if w >= 320 && h >= 240 {
+                        cfg.win_rect = Some((x, y, w, h));
+                    }
+                }
             } else if let Some(v) = line.strip_prefix("recent=") {
                 if cfg.recent.len() >= MAX_RECENT_FILES {
                     continue;
@@ -73,6 +92,19 @@ impl AppConfig {
         } else {
             "dark_mode=0\n"
         });
+        if let Some((x, y, w, h)) = self.win_rect {
+            out.push_str(&format!("win_rect={x},{y},{w},{h}\n"));
+        }
+        out.push_str(if self.maximized {
+            "maximized=1\n"
+        } else {
+            "maximized=0\n"
+        });
+        out.push_str(if self.fullscreen {
+            "fullscreen=1\n"
+        } else {
+            "fullscreen=0\n"
+        });
         for entry in self.recent.iter().take(MAX_RECENT_FILES) {
             let p = entry.path.to_string_lossy();
             if p.contains('\n') || p.contains('\r') {
@@ -95,6 +127,21 @@ impl AppConfig {
     pub fn set_dark_mode(&mut self, dark: bool) {
         if self.dark_mode != dark {
             self.dark_mode = dark;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_window_state(
+        &mut self,
+        win_rect: Option<(i32, i32, i32, i32)>,
+        maximized: bool,
+        fullscreen: bool,
+    ) {
+        if self.win_rect != win_rect || self.maximized != maximized || self.fullscreen != fullscreen
+        {
+            self.win_rect = win_rect;
+            self.maximized = maximized;
+            self.fullscreen = fullscreen;
             self.dirty = true;
         }
     }

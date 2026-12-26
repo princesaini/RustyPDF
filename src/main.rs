@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod assoc;
 mod cache;
 mod config;
 mod dialog;
@@ -20,8 +21,8 @@ use print::print_document;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, MonitorFromRect, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -32,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, LoadCursorW, LoadImageW, RegisterClassExW, SetWindowLongPtrW, ShowWindow,
     TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON,
     IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SW_SHOW, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    SW_SHOW, SW_SHOWMAXIMIZED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 fn open_path_modal(hwnd: HWND, app_cell: &RefCell<App>, path: &Path, restore: Option<(usize, f32, i32, bool)>) {
@@ -135,6 +136,13 @@ fn run_deferred(hwnd: HWND, app_cell: &RefCell<App>, action: DeferredAction) {
                 print_document(hwnd, doc, app.current_page(), app.rotate());
             }
         }
+        DeferredAction::SetDefaultApp => match assoc::open_default_apps_settings() {
+            Ok(()) => {}
+            Err(e) => {
+                let theme = app_cell.borrow().theme;
+                show_error(hwnd, "RustyPDF — Default PDF App", &e, &theme);
+            }
+        },
         DeferredAction::About => {
             let theme = app_cell.borrow().theme;
             show_about(hwnd, &theme);
@@ -142,6 +150,10 @@ fn run_deferred(hwnd: HWND, app_cell: &RefCell<App>, action: DeferredAction) {
         DeferredAction::Shortcuts => {
             let theme = app_cell.borrow().theme;
             show_shortcuts(hwnd, &theme);
+        }
+        DeferredAction::ShowError(title, msg) => {
+            let theme = app_cell.borrow().theme;
+            show_error(hwnd, &title, &msg, &theme);
         }
     }
 }
@@ -172,6 +184,17 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn main() {
+    // Support headless CLI registration flags for scripting / installers.
+    if let Some(flag) = std::env::args().nth(1) {
+        if flag == "--register" {
+            let _ = assoc::register();
+            return;
+        } else if flag == "--unregister" {
+            assoc::unregister();
+            return;
+        }
+    }
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -226,9 +249,31 @@ fn main() {
         RegisterClassExW(&wc);
     }
 
+    let config = config::AppConfig::load();
     let dpi_scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0;
-    let init_w = (960.0 * dpi_scale).round() as i32;
-    let init_h = (700.0 * dpi_scale).round() as i32;
+    let default_w = (960.0 * dpi_scale).round() as i32;
+    let default_h = (700.0 * dpi_scale).round() as i32;
+
+    // Validate saved window rect is still visible on a connected monitor.
+    let (init_x, init_y, init_w, init_h) = match config.win_rect {
+        Some((x, y, w, h)) => {
+            let r = RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+            let on_screen = unsafe { !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid() };
+            if on_screen && w >= 320 && h >= 240 {
+                (x, y, w, h)
+            } else {
+                (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h)
+            }
+        }
+        None => (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h),
+    };
+    let start_fullscreen = config.fullscreen;
+    let start_maximized = config.maximized;
 
     let hwnd = match unsafe {
         CreateWindowExW(
@@ -236,8 +281,8 @@ fn main() {
             class_name,
             w!("RustyPDF"),
             WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            init_x,
+            init_y,
             init_w,
             init_h,
             None,
@@ -253,7 +298,7 @@ fn main() {
         }
     };
 
-    let app = match App::new(hwnd) {
+    let app = match App::new(hwnd, config) {
         Ok(a) => a,
         Err(err) => {
             show_error(hwnd, "RustyPDF — Startup Error", &err, &theme::Theme::light());
@@ -268,6 +313,15 @@ fn main() {
     }
     app_cell.borrow().attach_child_cell(&*app_cell);
 
+    // Restore window mode before opening CLI document so Fit Width uses the exact final viewport.
+    if start_fullscreen {
+        app_cell.borrow_mut().restore_window_mode();
+    } else if start_maximized {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        }
+    }
+
     // Open file passed on command line (supports Windows "Open with" & drag onto exe).
     if let Some(arg) = std::env::args_os().nth(1) {
         let path = PathBuf::from(arg);
@@ -276,8 +330,10 @@ fn main() {
         }
     }
 
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+    if start_fullscreen || !start_maximized {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
     }
 
     // Pure event-driven message loop: 0.0% CPU when idle!

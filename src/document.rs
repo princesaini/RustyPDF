@@ -1,7 +1,8 @@
 use crate::pdfium::{
-    FS_RECTF, FS_SIZEF, FPDF_ANNOT, FPDF_BITMAP_BGRX, FPDF_BOOKMARK, FPDF_DOCUMENT,
-    FPDF_LCD_TEXT, FPDF_LINK, FPDF_PAGE, FPDF_TEXTPAGE, PDFACTION_GOTO, PDFACTION_URI,
-    PdfiumApi,
+    FS_RECTF, FS_SIZEF, FPDF_ANNOT, FPDF_BITMAP_BGR, FPDF_BITMAP_BGRA, FPDF_BITMAP_BGRA_PREMUL,
+    FPDF_BITMAP_BGRX, FPDF_BITMAP_GRAY, FPDF_BOOKMARK, FPDF_DOCUMENT, FPDF_LCD_TEXT, FPDF_LINK,
+    FPDF_PAGE, FPDF_PAGEOBJECT, FPDF_PAGEOBJ_FORM, FPDF_PAGEOBJ_IMAGE, FPDF_TEXTPAGE,
+    PDFACTION_GOTO, PDFACTION_URI, PdfiumApi,
 };
 use crate::theme::invert_bgrx_soft;
 use std::collections::VecDeque;
@@ -583,6 +584,213 @@ impl Document {
         }
         self.link_cache.push_front(CachedLinks { page_index, links });
         &self.link_cache.front().unwrap().links
+    }
+
+    /// Returns `true` if a PDF image object exists under normalized page coords `(nx, ny)`.
+    pub fn has_image_at_norm(&self, page_index: usize, nx: f32, ny: f32, rotate: i32) -> bool {
+        let Some(&(pw, ph)) = self.page_sizes.get(page_index) else {
+            return false;
+        };
+        let (px, py) = norm_to_pdf(nx, ny, pw, ph, rotate);
+        let api = self.api;
+        let page = unsafe { (api.load_page)(self.handle, page_index as c_int) };
+        if page.is_null() {
+            return false;
+        }
+        let found = Self::find_image_obj_on_page(api, page, px as f32, py as f32).is_some();
+        unsafe { (api.close_page)(page) };
+        found
+    }
+
+    /// Extracts the topmost image object at `(nx, ny)` as a bottom-up 32-bit BGRx DIB buffer
+    /// (composited over white if transparent) ready for Windows `CF_DIB` clipboard copy.
+    pub fn extract_image_dib_at_norm(
+        &self,
+        page_index: usize,
+        nx: f32,
+        ny: f32,
+        rotate: i32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let &(pw, ph) = self.page_sizes.get(page_index)?;
+        let (px, py) = norm_to_pdf(nx, ny, pw, ph, rotate);
+        let api = self.api;
+        let page = unsafe { (api.load_page)(self.handle, page_index as c_int) };
+        if page.is_null() {
+            return None;
+        }
+
+        let result = (|| {
+            let obj = Self::find_image_obj_on_page(api, page, px as f32, py as f32)?;
+            // Prefer rendered bitmap (applies PDF colorspace/masks/ICC); fall back to raw bitmap.
+            let mut bmp = unsafe { (api.image_obj_get_rendered_bitmap)(self.handle, page, obj) };
+            if bmp.is_null() {
+                bmp = unsafe { (api.image_obj_get_bitmap)(obj) };
+            }
+            if bmp.is_null() {
+                return None;
+            }
+            let dib = Self::bitmap_to_bottom_up_bgrx(api, bmp);
+            unsafe { (api.bitmap_destroy)(bmp) };
+            dib
+        })();
+
+        unsafe { (api.close_page)(page) };
+        result
+    }
+
+    fn find_image_obj_on_page(
+        api: &'static PdfiumApi,
+        page: FPDF_PAGE,
+        px: f32,
+        py: f32,
+    ) -> Option<FPDF_PAGEOBJECT> {
+        fn walk_objects(
+            api: &'static PdfiumApi,
+            count: c_int,
+            get_obj: &dyn Fn(c_int) -> FPDF_PAGEOBJECT,
+            px: f32,
+            py: f32,
+            depth: usize,
+        ) -> Option<FPDF_PAGEOBJECT> {
+            if depth > 4 || count <= 0 {
+                return None;
+            }
+            // Reverse order so the topmost overlapping image is picked first.
+            for i in (0..count).rev() {
+                let obj = get_obj(i);
+                if obj.is_null() {
+                    continue;
+                }
+                let ty = unsafe { (api.page_obj_get_type)(obj) };
+                if ty == FPDF_PAGEOBJ_IMAGE {
+                    let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    if unsafe { (api.page_obj_get_bounds)(obj, &mut l, &mut b, &mut r, &mut t) } != 0
+                    {
+                        let x0 = l.min(r);
+                        let x1 = l.max(r);
+                        let y0 = b.min(t);
+                        let y1 = b.max(t);
+                        if px >= x0 && px <= x1 && py >= y0 && py <= y1 {
+                            return Some(obj);
+                        }
+                    }
+                } else if ty == FPDF_PAGEOBJ_FORM {
+                    let fc = unsafe { (api.form_obj_count_objects)(obj) };
+                    let form_get = |idx: c_int| unsafe { (api.form_obj_get_object)(obj, idx) };
+                    if let Some(hit) = walk_objects(api, fc, &form_get, px, py, depth + 1) {
+                        return Some(hit);
+                    }
+                }
+            }
+            None
+        }
+
+        let count = unsafe { (api.page_count_objects)(page) };
+        let page_get = |idx: c_int| unsafe { (api.page_get_object)(page, idx) };
+        walk_objects(api, count, &page_get, px, py, 0)
+    }
+
+    fn bitmap_to_bottom_up_bgrx(
+        api: &'static PdfiumApi,
+        bmp: crate::pdfium::FPDF_BITMAP,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let w = unsafe { (api.bitmap_get_width)(bmp) };
+        let h = unsafe { (api.bitmap_get_height)(bmp) };
+        let stride = unsafe { (api.bitmap_get_stride)(bmp) };
+        let format = unsafe { (api.bitmap_get_format)(bmp) };
+        let src_ptr = unsafe { (api.bitmap_get_buffer)(bmp) } as *const u8;
+        if w <= 0 || h <= 0 || stride <= 0 || src_ptr.is_null() {
+            return None;
+        }
+        // Guard against absurdly huge malformed image dimensions (max 8192px / 256 MB).
+        let wu = w as u32;
+        let hu = h as u32;
+        if wu > 8192 || hu > 8192 {
+            return None;
+        }
+        let dst_row = (wu as usize).checked_mul(4)?;
+        let dst_len = dst_row.checked_mul(hu as usize)?;
+        if dst_len > 256 * 1024 * 1024 {
+            return None;
+        }
+        let src_len = (stride as usize).checked_mul(hu as usize)?;
+        let src = unsafe { std::slice::from_raw_parts(src_ptr, src_len) };
+
+        let mut dst = vec![255u8; dst_len];
+        for y in 0..hu as usize {
+            let srow = &src[y * stride as usize..];
+            // Windows CF_DIB positive height expects bottom-up scanlines.
+            let dy = (hu as usize - 1) - y;
+            let drow = &mut dst[dy * dst_row..(dy + 1) * dst_row];
+
+            match format {
+                FPDF_BITMAP_GRAY => {
+                    for x in 0..wu as usize {
+                        let g = *srow.get(x)?;
+                        let o = x * 4;
+                        drow[o] = g;
+                        drow[o + 1] = g;
+                        drow[o + 2] = g;
+                        drow[o + 3] = 255;
+                    }
+                }
+                FPDF_BITMAP_BGR => {
+                    for x in 0..wu as usize {
+                        let s = x * 3;
+                        let o = x * 4;
+                        if s + 2 >= srow.len() {
+                            break;
+                        }
+                        drow[o] = srow[s];
+                        drow[o + 1] = srow[s + 1];
+                        drow[o + 2] = srow[s + 2];
+                        drow[o + 3] = 255;
+                    }
+                }
+                FPDF_BITMAP_BGRX => {
+                    for x in 0..wu as usize {
+                        let o = x * 4;
+                        if o + 3 >= srow.len() {
+                            break;
+                        }
+                        drow[o] = srow[o];
+                        drow[o + 1] = srow[o + 1];
+                        drow[o + 2] = srow[o + 2];
+                        drow[o + 3] = 255;
+                    }
+                }
+                FPDF_BITMAP_BGRA => {
+                    for x in 0..wu as usize {
+                        let o = x * 4;
+                        if o + 3 >= srow.len() {
+                            break;
+                        }
+                        let a = srow[o + 3] as u32;
+                        let inv = 255 - a;
+                        drow[o] = ((srow[o] as u32 * a + 255 * inv) / 255) as u8;
+                        drow[o + 1] = ((srow[o + 1] as u32 * a + 255 * inv) / 255) as u8;
+                        drow[o + 2] = ((srow[o + 2] as u32 * a + 255 * inv) / 255) as u8;
+                        drow[o + 3] = 255;
+                    }
+                }
+                FPDF_BITMAP_BGRA_PREMUL => {
+                    for x in 0..wu as usize {
+                        let o = x * 4;
+                        if o + 3 >= srow.len() {
+                            break;
+                        }
+                        let a = srow[o + 3] as u32;
+                        let inv = 255 - a;
+                        drow[o] = srow[o].saturating_add(inv as u8);
+                        drow[o + 1] = srow[o + 1].saturating_add(inv as u8);
+                        drow[o + 2] = srow[o + 2].saturating_add(inv as u8);
+                        drow[o + 3] = 255;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some((wu, hu, dst))
     }
 
     fn resolve_link_target(
