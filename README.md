@@ -4,6 +4,16 @@ A fast, lightweight, minimalist PDF reader for **Windows 11**, written in **Rust
 
 Designed strictly around **must-have** PDF reading features—no browser engine, no GUI framework bloat, zero idle CPU usage, and a tiny binary footprint.
 
+<table>
+  <tr>
+    <th>Light Mode</th>
+    <th>Dark Mode</th>
+  </tr>
+  <tr>
+    <td><img width="830" alt="Light Mode" src="https://github.com/user-attachments/assets/e1ef0593-05ab-4193-97ec-2961a6f43543" /></td>
+    <td><img width="830" alt="Dark Mode" src="https://github.com/user-attachments/assets/93722a6e-758e-4abc-b7a4-628d21e60692" /></td>
+  </tr>
+</table>
 ---
 
 ## Highlights
