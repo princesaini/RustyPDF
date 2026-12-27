@@ -115,6 +115,7 @@ pub const IDM_SIDEBAR: usize = 1207;
 pub const IDM_DARK_MODE: usize = 1208;
 pub const IDM_FULLSCREEN: usize = 1209;
 pub const IDM_ROTATE_CCW: usize = 1210;
+pub const IDM_TWO_PAGE: usize = 1211;
 
 pub const IDM_PREV_PAGE: usize = 1301;
 pub const IDM_NEXT_PAGE: usize = 1302;
@@ -168,6 +169,7 @@ const VIEW_ITEMS: &[MenuItemSpec] = &[
     SEP,
     MenuItemSpec { id: IDM_FIT_WIDTH, label: "Fit Width", shortcut: "Ctrl+1" },
     MenuItemSpec { id: IDM_FIT_PAGE, label: "Fit Page", shortcut: "Ctrl+0" },
+    MenuItemSpec { id: IDM_TWO_PAGE, label: "Two-Page View", shortcut: "Ctrl+3" },
     SEP,
     MenuItemSpec { id: IDM_ROTATE_CW, label: "Rotate Clockwise", shortcut: "Ctrl+Shift+R" },
     MenuItemSpec { id: IDM_ROTATE_CCW, label: "Rotate Counter-Clockwise", shortcut: "Ctrl+Shift+L" },
@@ -228,6 +230,7 @@ pub struct MenuState {
     pub can_next: bool,
     pub fit_width: bool,
     pub fit_page: bool,
+    pub two_page: bool,
     pub sidebar_open: bool,
     pub dark_mode: bool,
     pub fullscreen: bool,
@@ -261,6 +264,7 @@ impl MenuState {
         match id {
             IDM_FIT_WIDTH => self.has_doc && self.fit_width,
             IDM_FIT_PAGE => self.has_doc && self.fit_page,
+            IDM_TWO_PAGE => self.two_page,
             IDM_SIDEBAR => self.has_doc && self.sidebar_open,
             IDM_DARK_MODE => self.dark_mode,
             IDM_FULLSCREEN => self.fullscreen,

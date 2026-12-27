@@ -13,6 +13,7 @@ pub struct RecentEntry {
 #[derive(Clone, Debug, Default)]
 pub struct AppConfig {
     pub dark_mode: bool,
+    pub two_page: bool,
     pub recent: Vec<RecentEntry>,
     pub win_rect: Option<(i32, i32, i32, i32)>, // (x, y, w, h) normal/restored rect
     pub maximized: bool,
@@ -39,6 +40,8 @@ impl AppConfig {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("dark_mode=") {
                 cfg.dark_mode = v == "1" || v.eq_ignore_ascii_case("true");
+            } else if let Some(v) = line.strip_prefix("two_page=") {
+                cfg.two_page = v == "1" || v.eq_ignore_ascii_case("true");
             } else if let Some(v) = line.strip_prefix("maximized=") {
                 cfg.maximized = v == "1" || v.eq_ignore_ascii_case("true");
             } else if let Some(v) = line.strip_prefix("fullscreen=") {
@@ -92,6 +95,11 @@ impl AppConfig {
         } else {
             "dark_mode=0\n"
         });
+        out.push_str(if self.two_page {
+            "two_page=1\n"
+        } else {
+            "two_page=0\n"
+        });
         if let Some((x, y, w, h)) = self.win_rect {
             out.push_str(&format!("win_rect={x},{y},{w},{h}\n"));
         }
@@ -127,6 +135,13 @@ impl AppConfig {
     pub fn set_dark_mode(&mut self, dark: bool) {
         if self.dark_mode != dark {
             self.dark_mode = dark;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_two_page(&mut self, two_page: bool) {
+        if self.two_page != two_page {
+            self.two_page = two_page;
             self.dirty = true;
         }
     }

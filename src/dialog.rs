@@ -277,7 +277,7 @@ fn run_info_dialog(owner: HWND, title: &str, kind: InfoKind, btn_label: &'static
     let dpi = (unsafe { GetDpiForWindow(owner) }.max(96) as f32) / 96.0;
     let (dw, dh) = match &kind {
         InfoKind::About => (420.0, 232.0),
-        InfoKind::Shortcuts => (440.0, 488.0),
+        InfoKind::Shortcuts => (440.0, 508.0),
         InfoKind::Properties(_) => (480.0, 316.0),
         InfoKind::Message { .. } => (410.0, 178.0),
     };
@@ -491,6 +491,7 @@ unsafe extern "system" fn info_wnd_proc(
                             ("Ctrl+1", "Fit width"),
                             ("Ctrl+0", "Fit page"),
                             ("Ctrl+2", "Actual size (100%)"),
+                            ("Ctrl+3", "Two-page view"),
                             ("Ctrl+Shift+R", "Rotate clockwise"),
                             ("Ctrl+Shift+L", "Rotate counter-clockwise"),
                             ("Ctrl+B", "Bookmarks sidebar"),

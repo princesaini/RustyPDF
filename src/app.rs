@@ -9,8 +9,8 @@ use crate::menu::{
     IDM_FIND_NEXT, IDM_FIND_PREV, IDM_FIRST_PAGE, IDM_FIT_PAGE, IDM_FIT_WIDTH, IDM_FULLSCREEN,
     IDM_LAST_PAGE, IDM_NEXT_PAGE, IDM_OPEN, IDM_OPEN_WITH, IDM_PREV_PAGE, IDM_PRINT,
     IDM_PROPERTIES, IDM_RECENT_BASE, IDM_RECENT_CLEAR, IDM_RECENT_END, IDM_RELOAD, IDM_ROTATE_CCW,
-    IDM_ROTATE_CW, IDM_SELECT_ALL, IDM_SET_DEFAULT, IDM_SHORTCUTS, IDM_SIDEBAR, IDM_ZOOM_IN,
-    IDM_ZOOM_OUT, MENU_BAR_HEIGHT, TOP_MENUS,
+    IDM_ROTATE_CW, IDM_SELECT_ALL, IDM_SET_DEFAULT, IDM_SHORTCUTS, IDM_SIDEBAR, IDM_TWO_PAGE,
+    IDM_ZOOM_IN, IDM_ZOOM_OUT, MENU_BAR_HEIGHT, TOP_MENUS,
 };
 use crate::theme::Theme;
 use crate::ui::{
@@ -226,6 +226,7 @@ pub struct App {
 
     zoom: f32,
     fit_mode: FitMode,
+    two_page: bool,
     rotate: i32,
     scroll_x: f32,
     scroll_y: f32,
@@ -330,6 +331,7 @@ impl App {
         let fmt_title = make_fmt(26.0, true, 1)?;
         let fmt_btn = make_fmt(13.5, true, 1)?;
 
+        let config_two_page = config.two_page;
         let theme = Theme::for_mode(config.dark_mode);
         let edit_bg_brush = unsafe { CreateSolidBrush(COLORREF(theme.input_bg_hex_bgr())) };
         let edit_font = Self::create_edit_font(dpi_scale);
@@ -363,6 +365,7 @@ impl App {
             doc_max_w: 0.0,
             zoom: 1.0,
             fit_mode: FitMode::Width,
+            two_page: config_two_page,
             rotate: 0,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -744,6 +747,7 @@ impl App {
                     self.sidebar_open,
                     self.fit_mode == FitMode::Width,
                     self.fit_mode == FitMode::Page,
+                    self.two_page,
                     self.find_open,
                     self.theme.is_dark,
                 );
@@ -827,22 +831,58 @@ impl App {
         self.position_child_edits();
     }
 
+    fn toggle_two_page(&mut self) {
+        self.two_page = !self.two_page;
+        self.config.set_two_page(self.two_page);
+        self.config.save_if_dirty();
+        if self.doc.is_some() {
+            let keep_page = self.current_page;
+            self.cache.clear(); // Drop old-zoom bitmaps immediately to keep RAM low.
+            if self.fit_mode != FitMode::None {
+                self.recompute_fit_zoom();
+            }
+            self.relayout_pages();
+            self.jump_to_page(keep_page);
+            self.show_toast(if self.two_page {
+                "Two-page view"
+            } else {
+                "Single-page view"
+            });
+        } else {
+            self.invalidate();
+        }
+    }
+
     fn recompute_fit_zoom(&mut self) {
         let Some(doc) = &self.doc else {
             return;
         };
         let (_, _, vw, vh) = self.viewport();
-        let (pw, ph) = doc.rotated_page_size(self.current_page, self.rotate);
-        let avail_w = (vw - PAGE_PAD * 2.0).max(80.0);
+        let count = doc.page_count();
+        let (spread_w, spread_h) = if self.two_page && count > 1 {
+            let pair_start = self.current_page & !1;
+            let (lw, lh) = doc.rotated_page_size(pair_start, self.rotate);
+            if pair_start + 1 < count {
+                let (rw, rh) = doc.rotated_page_size(pair_start + 1, self.rotate);
+                (lw + rw, lh.max(rh))
+            } else {
+                (lw, lh)
+            }
+        } else {
+            doc.rotated_page_size(self.current_page, self.rotate)
+        };
+        let gap_reserve = if self.two_page && count > 1 {
+            PAGE_GAP
+        } else {
+            0.0
+        };
+        let avail_w = (vw - PAGE_PAD * 2.0 - gap_reserve).max(80.0);
         let avail_h = (vh - PAGE_PAD * 2.0).max(80.0);
         let z = match self.fit_mode {
-            FitMode::Width => avail_w / pw.max(1.0),
-            FitMode::Page => (avail_w / pw.max(1.0)).min(avail_h / ph.max(1.0)),
+            FitMode::Width => avail_w / spread_w.max(1.0),
+            FitMode::Page => (avail_w / spread_w.max(1.0)).min(avail_h / spread_h.max(1.0)),
             FitMode::None => self.zoom,
         };
-        // PDF points are 72 DPI; DIPs are 96 DPI (96/72 = 1.3333). Wait: let zoom=1.0 mean
-        // 1 PDF pt = 96/72 DIP (physical actual size 100%)? Using direct scale factor keeps
-        // fit-width intuitive and makes 100% match standard PDF viewers (1.333x of 72pt).
         self.zoom = z.clamp(ZOOM_MIN, ZOOM_MAX);
     }
 
@@ -858,24 +898,70 @@ impl App {
         self.page_positions.reserve(count);
 
         let mut max_w = 0.0f32;
-        for i in 0..count {
-            let (pw, _) = doc.rotated_page_size(i, self.rotate);
-            let dw = pw * self.zoom;
-            if dw > max_w {
-                max_w = dw;
+        if self.two_page {
+            let mut i = 0;
+            while i < count {
+                let (lw, _) = doc.rotated_page_size(i, self.rotate);
+                let row_w = if i + 1 < count {
+                    let (rw, _) = doc.rotated_page_size(i + 1, self.rotate);
+                    lw * self.zoom + PAGE_GAP + rw * self.zoom
+                } else {
+                    lw * self.zoom
+                };
+                if row_w > max_w {
+                    max_w = row_w;
+                }
+                i += 2;
+            }
+        } else {
+            for i in 0..count {
+                let (pw, _) = doc.rotated_page_size(i, self.rotate);
+                let dw = pw * self.zoom;
+                if dw > max_w {
+                    max_w = dw;
+                }
             }
         }
         self.doc_max_w = max_w;
         let content_w = vw.max(max_w + PAGE_PAD * 2.0);
 
         let mut y = PAGE_PAD;
-        for i in 0..count {
-            let (pw, ph) = doc.rotated_page_size(i, self.rotate);
-            let dw = pw * self.zoom;
-            let dh = ph * self.zoom;
-            let x = ((content_w - dw) * 0.5).max(PAGE_PAD);
-            self.page_positions.push(PagePos { x, y, w: dw, h: dh });
-            y += dh + PAGE_GAP;
+        if self.two_page {
+            let mut i = 0;
+            while i < count {
+                let (lpw, lph) = doc.rotated_page_size(i, self.rotate);
+                let lw = lpw * self.zoom;
+                let lh = lph * self.zoom;
+                if i + 1 < count {
+                    let (rpw, rph) = doc.rotated_page_size(i + 1, self.rotate);
+                    let rw = rpw * self.zoom;
+                    let rh = rph * self.zoom;
+                    let row_w = lw + PAGE_GAP + rw;
+                    let x = ((content_w - row_w) * 0.5).max(PAGE_PAD);
+                    self.page_positions.push(PagePos { x, y, w: lw, h: lh });
+                    self.page_positions.push(PagePos {
+                        x: x + lw + PAGE_GAP,
+                        y,
+                        w: rw,
+                        h: rh,
+                    });
+                    y += lh.max(rh) + PAGE_GAP;
+                } else {
+                    let x = ((content_w - lw) * 0.5).max(PAGE_PAD);
+                    self.page_positions.push(PagePos { x, y, w: lw, h: lh });
+                    y += lh + PAGE_GAP;
+                }
+                i += 2;
+            }
+        } else {
+            for i in 0..count {
+                let (pw, ph) = doc.rotated_page_size(i, self.rotate);
+                let dw = pw * self.zoom;
+                let dh = ph * self.zoom;
+                let x = ((content_w - dw) * 0.5).max(PAGE_PAD);
+                self.page_positions.push(PagePos { x, y, w: dw, h: dh });
+                y += dh + PAGE_GAP;
+            }
         }
         self.doc_total_h = if count > 0 {
             y - PAGE_GAP + PAGE_PAD
@@ -1446,13 +1532,24 @@ impl App {
             ToolBtn::Sidebar => self.toggle_sidebar(),
             ToolBtn::PrevPage => {
                 if self.current_page > 0 {
-                    self.jump_to_page(self.current_page - 1);
+                    let target = if self.two_page {
+                        (self.current_page & !1).saturating_sub(2)
+                    } else {
+                        self.current_page.saturating_sub(1)
+                    };
+                    self.jump_to_page(target);
                 }
             }
             ToolBtn::NextPage => {
                 if let Some(doc) = &self.doc {
-                    if self.current_page + 1 < doc.page_count() {
-                        self.jump_to_page(self.current_page + 1);
+                    let count = doc.page_count();
+                    let next = if self.two_page {
+                        (self.current_page & !1) + 2
+                    } else {
+                        self.current_page + 1
+                    };
+                    if next < count {
+                        self.jump_to_page(next);
                     }
                 }
             }
@@ -1460,6 +1557,7 @@ impl App {
             ToolBtn::ZoomIn => self.zoom_step(1, None),
             ToolBtn::FitWidth => self.set_fit_mode(FitMode::Width),
             ToolBtn::FitPage => self.set_fit_mode(FitMode::Page),
+            ToolBtn::TwoPage => self.toggle_two_page(),
             ToolBtn::Rotate => self.rotate_cw(),
             ToolBtn::Find => {
                 if self.find_open {
@@ -1595,6 +1693,7 @@ impl App {
             can_next: page_count > 0 && self.current_page + 1 < page_count,
             fit_width: self.fit_mode == FitMode::Width,
             fit_page: self.fit_mode == FitMode::Page,
+            two_page: self.two_page,
             sidebar_open: self.sidebar_open,
             dark_mode: self.theme.is_dark,
             fullscreen: self.fullscreen,
@@ -1619,6 +1718,7 @@ impl App {
                 self.sidebar_open,
                 self.fit_mode == FitMode::Width,
                 self.fit_mode == FitMode::Page,
+                self.two_page,
                 self.find_open,
                 self.theme.is_dark,
             );
@@ -1775,9 +1875,13 @@ impl App {
 
         let vis_top = self.scroll_y - 24.0;
         let vis_bot = self.scroll_y + vh + 24.0;
-        let first = self
+        let mut first = self
             .page_positions
             .partition_point(|p| p.y + p.h < vis_top);
+        // Keep two-page spreads together when left/right pages have different heights.
+        if self.two_page && (first & 1) == 1 {
+            first -= 1;
+        }
 
         let positions_len = self.page_positions.len();
         for idx in first..positions_len {
@@ -2076,6 +2180,7 @@ impl App {
             self.sidebar_open,
             self.doc.is_some() && self.fit_mode == FitMode::Width,
             self.doc.is_some() && self.fit_mode == FitMode::Page,
+            self.two_page,
             self.find_open,
             self.theme.is_dark,
         );
@@ -2775,6 +2880,10 @@ impl App {
                             self.set_fit_mode(FitMode::Page);
                             None
                         }
+                        IDM_TWO_PAGE => {
+                            self.toggle_two_page();
+                            None
+                        }
                         IDM_ROTATE_CW => {
                             self.rotate_cw();
                             None
@@ -3188,6 +3297,10 @@ impl App {
                     }
                     0x32 | 0x62 if ctrl => {
                         self.set_zoom(1.0, None);
+                        None
+                    }
+                    0x33 | 0x63 if ctrl => {
+                        self.toggle_two_page();
                         None
                     }
                     0x1B => {

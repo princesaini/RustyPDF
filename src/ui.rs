@@ -26,6 +26,7 @@ pub enum ToolBtn {
     ZoomIn,
     FitWidth,
     FitPage,
+    TwoPage,
     Rotate,
     Find,
     Theme,
@@ -79,6 +80,7 @@ pub fn build_toolbar_layout(
     sidebar_open: bool,
     fit_width: bool,
     fit_page: bool,
+    two_page: bool,
     find_open: bool,
     dark_mode: bool,
 ) -> ToolbarLayout {
@@ -149,7 +151,7 @@ pub fn build_toolbar_layout(
     x += 9.0;
 
     // Right-center: Zoom controls
-    let compact = width < 520.0;
+    let compact = width < 560.0;
     buttons.push(ButtonRect {
         id: ToolBtn::ZoomOut,
         x,
@@ -195,6 +197,16 @@ pub fn build_toolbar_layout(
             w: bw,
             h: bh,
             active: fit_page,
+            disabled: !has_doc,
+        });
+        x += bw + gap;
+        buttons.push(ButtonRect {
+            id: ToolBtn::TwoPage,
+            x,
+            y: by,
+            w: bw,
+            h: bh,
+            active: two_page,
             disabled: !has_doc,
         });
         x += bw + gap;
@@ -476,6 +488,33 @@ pub fn draw_icon(
             polyline(&[(cx + 2.5, cy - 6.0), (cx + 6.0, cy - 6.0), (cx + 6.0, cy - 2.5)], false);
             polyline(&[(cx - 6.0, cy + 2.5), (cx - 6.0, cy + 6.0), (cx - 2.5, cy + 6.0)], false);
             polyline(&[(cx + 2.5, cy + 6.0), (cx + 6.0, cy + 6.0), (cx + 6.0, cy + 2.5)], false);
+        }
+        ToolBtn::TwoPage => {
+            // Two side-by-side page outlines
+            let left = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - 7.5,
+                    top: cy - 5.8,
+                    right: cx - 1.0,
+                    bottom: cy + 5.8,
+                },
+                radiusX: 1.2,
+                radiusY: 1.2,
+            };
+            let right = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx + 1.0,
+                    top: cy - 5.8,
+                    right: cx + 7.5,
+                    bottom: cy + 5.8,
+                },
+                radiusX: 1.2,
+                radiusY: 1.2,
+            };
+            unsafe {
+                rt.DrawRoundedRectangle(&left, brush, sw, stroke_style);
+                rt.DrawRoundedRectangle(&right, brush, sw, stroke_style);
+            }
         }
         ToolBtn::Rotate => {
             // Clockwise 270-degree circular arrow centered at (cx, cy)
