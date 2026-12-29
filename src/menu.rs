@@ -4,7 +4,7 @@ use crate::config::RecentEntry;
 use crate::dialog::to_wide;
 use crate::theme::Theme;
 use crate::ui::d2d_color;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -13,18 +13,25 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_MEASURING_MODE_NATURAL,
 };
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, DrawTextW, FillRect, ScreenToClient, SelectObject, SetBkMode,
-    SetTextColor, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, HGDIOBJ, TRANSPARENT,
+    ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, ExcludeClipRect, FillRect,
+    GetWindowDC, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, DT_LEFT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_CHECKED, ODS_DISABLED, ODS_GRAYED, ODS_SELECTED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, EndMenu, SetMenuInfo,
-    SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx, HHOOK, MENUINFO, MF_GRAYED,
-    MF_OWNERDRAW, MF_POPUP, MF_SEPARATOR, MIM_APPLYTOSUBMENUS, MIM_BACKGROUND, MSG, TPM_LEFTALIGN,
-    TPM_TOPALIGN, WH_MSGFILTER, WM_KEYDOWN, WM_MOUSEMOVE,
+    AppendMenuW, CallNextHookEx, CallWindowProcW, CreatePopupMenu, DestroyMenu, EndMenu,
+    GetClassNameW, GetClientRect, GetWindowRect, SetMenuInfo, SetWindowLongPtrW,
+    SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx, CWPSTRUCT, GWLP_WNDPROC, HHOOK,
+    MENUINFO, MF_GRAYED, MF_OWNERDRAW, MF_POPUP, MF_SEPARATOR, MIM_APPLYTOSUBMENUS,
+    MIM_BACKGROUND, MSG, TPM_LEFTALIGN, TPM_TOPALIGN, WH_CALLWNDPROC, WH_MSGFILTER, WM_CREATE,
+    WM_KEYDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCPAINT, WM_PRINT, WM_WINDOWPOSCHANGING, WNDPROC,
 };
 
 #[link(name = "kernel32")]
@@ -33,12 +40,157 @@ extern "system" {
 }
 
 const MSGF_MENU: i32 = 2;
+const PRF_NONCLIENT: u32 = 0x0000_0002;
 
 thread_local! {
     static HOOK_OWNER: Cell<isize> = const { Cell::new(0) };
     static HOOK_ACTIVE_IDX: Cell<usize> = const { Cell::new(0) };
     static HOOK_DPI_SCALE: Cell<f32> = const { Cell::new(1.0) };
     static HOOK_NEXT_IDX: Cell<Option<usize>> = const { Cell::new(None) };
+    static HOOK_MENU_BG: Cell<u32> = const { Cell::new(0xFFFFFF) };
+    static HOOK_MENU_DARK: Cell<bool> = const { Cell::new(false) };
+    static POPUP_ORIG_PROCS: RefCell<Vec<(isize, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe fn is_popup_menu_hwnd(hwnd: HWND) -> bool {
+    let mut cls = [0u16; 16];
+    let len = GetClassNameW(hwnd, &mut cls);
+    if len != 6 {
+        return false;
+    }
+    const MENU_CLASS: [u16; 6] = [b'#' as u16, b'3' as u16, b'2' as u16, b'7' as u16, b'6' as u16, b'8' as u16];
+    cls[..6] == MENU_CLASS
+}
+
+unsafe fn apply_popup_dwm(hwnd: HWND) {
+    let dark: i32 = if HOOK_MENU_DARK.get() { 1 } else { 0 };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const _ as *const _,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let corner = DWMWCP_ROUND.0;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner as *const _ as *const _,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let border = DWMWA_COLOR_NONE;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border as *const _ as *const _,
+        std::mem::size_of::<u32>() as u32,
+    );
+}
+
+unsafe fn paint_popup_nc_border(hwnd: HWND, hdc: HDC) {
+    let mut win_rc = RECT::default();
+    let mut cli_rc = RECT::default();
+    if !GetWindowRect(hwnd, &mut win_rc).is_ok() || !GetClientRect(hwnd, &mut cli_rc).is_ok() {
+        return;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    let _ = ClientToScreen(hwnd, &mut origin);
+    let cl_left = origin.x - win_rc.left;
+    let cl_top = origin.y - win_rc.top;
+    let cl_right = cl_left + (cli_rc.right - cli_rc.left);
+    let cl_bottom = cl_top + (cli_rc.bottom - cli_rc.top);
+
+    let full_rc = RECT {
+        left: 0,
+        top: 0,
+        right: win_rc.right - win_rc.left,
+        bottom: win_rc.bottom - win_rc.top,
+    };
+
+    let bg_brush = CreateSolidBrush(rgb_to_colorref(HOOK_MENU_BG.get()));
+    let _ = ExcludeClipRect(hdc, cl_left, cl_top, cl_right, cl_bottom);
+    FillRect(hdc, &full_rc, bg_brush);
+    let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+}
+
+unsafe extern "system" fn popup_menu_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig_raw = POPUP_ORIG_PROCS.with(|list| {
+        list.borrow()
+            .iter()
+            .find(|(h, _)| *h == hwnd.0 as isize)
+            .map(|(_, p)| *p)
+            .unwrap_or(0)
+    });
+    let orig: WNDPROC = if orig_raw != 0 {
+        std::mem::transmute(orig_raw)
+    } else {
+        None
+    };
+
+    match msg {
+        WM_NCPAINT => {
+            let hdc = GetWindowDC(Some(hwnd));
+            if !hdc.is_invalid() {
+                paint_popup_nc_border(hwnd, hdc);
+                let _ = ReleaseDC(Some(hwnd), hdc);
+            }
+            LRESULT(0)
+        }
+        WM_PRINT => {
+            let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            if (lparam.0 as u32 & PRF_NONCLIENT) != 0 {
+                let hdc = HDC(wparam.0 as *mut _);
+                if !hdc.is_invalid() {
+                    paint_popup_nc_border(hwnd, hdc);
+                }
+            }
+            res
+        }
+        WM_WINDOWPOSCHANGING => {
+            apply_popup_dwm(hwnd);
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        }
+        WM_NCDESTROY => {
+            POPUP_ORIG_PROCS.with(|list| {
+                list.borrow_mut().retain(|(h, _)| *h != hwnd.0 as isize);
+            });
+            if orig_raw != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig_raw);
+            }
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        }
+        _ => CallWindowProcW(orig, hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn popup_cwp_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let cwp = &*(lparam.0 as *const CWPSTRUCT);
+        if (cwp.message == WM_CREATE || cwp.message == WM_WINDOWPOSCHANGING)
+            && is_popup_menu_hwnd(cwp.hwnd)
+        {
+            let key = cwp.hwnd.0 as isize;
+            let already = POPUP_ORIG_PROCS.with(|list| {
+                list.borrow().iter().any(|(h, _)| *h == key)
+            });
+            if !already {
+                let prev = SetWindowLongPtrW(
+                    cwp.hwnd,
+                    GWLP_WNDPROC,
+                    popup_menu_wndproc as *const () as usize as isize,
+                );
+                if prev != 0 {
+                    POPUP_ORIG_PROCS.with(|list| list.borrow_mut().push((key, prev)));
+                    apply_popup_dwm(cwp.hwnd);
+                }
+            }
+        }
+    }
+    CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam)
 }
 
 unsafe extern "system" fn menu_msg_filter(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -487,14 +639,12 @@ pub fn show_popup_menu(
         HOOK_ACTIVE_IDX.set(index);
         HOOK_DPI_SCALE.set(dpi_scale);
         HOOK_NEXT_IDX.set(None);
+        HOOK_MENU_BG.set(theme.menu_bg_hex);
+        HOOK_MENU_DARK.set(theme.is_dark);
 
-        let hook = SetWindowsHookExW(
-            WH_MSGFILTER,
-            Some(menu_msg_filter),
-            None,
-            GetCurrentThreadId(),
-        )
-        .ok();
+        let tid = GetCurrentThreadId();
+        let hook = SetWindowsHookExW(WH_MSGFILTER, Some(menu_msg_filter), None, tid).ok();
+        let cwp_hook = SetWindowsHookExW(WH_CALLWNDPROC, Some(popup_cwp_hook), None, tid).ok();
 
         let _ = TrackPopupMenuEx(
             popup,
@@ -505,6 +655,9 @@ pub fn show_popup_menu(
             None,
         );
 
+        if let Some(h) = cwp_hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
         if let Some(h) = hook {
             let _ = UnhookWindowsHookEx(h);
         }
@@ -555,6 +708,16 @@ pub fn show_context_menu(
             }
         }
 
+        HOOK_MENU_BG.set(theme.menu_bg_hex);
+        HOOK_MENU_DARK.set(theme.is_dark);
+        let cwp_hook = SetWindowsHookExW(
+            WH_CALLWNDPROC,
+            Some(popup_cwp_hook),
+            None,
+            GetCurrentThreadId(),
+        )
+        .ok();
+
         let _ = TrackPopupMenuEx(
             popup,
             (TPM_LEFTALIGN | TPM_TOPALIGN).0,
@@ -563,6 +726,9 @@ pub fn show_context_menu(
             owner,
             None,
         );
+        if let Some(h) = cwp_hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
         let _ = DestroyMenu(popup);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
     }
