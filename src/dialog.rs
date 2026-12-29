@@ -453,7 +453,7 @@ unsafe extern "system" fn info_wnd_proc(
 
                         SelectObject(hdc, HGDIOBJ(s.font.0));
                         SetTextColor(hdc, rgb_to_colorref(s.colors.muted));
-                        let mut ver: Vec<u16> = "Version 0.1.0".encode_utf16().collect();
+                        let mut ver: Vec<u16> = concat!("Version ", env!("CARGO_PKG_VERSION")).encode_utf16().collect();
                         let mut vr = RECT {
                             left: tx,
                             top: (50.0 * dpi).round() as i32,
