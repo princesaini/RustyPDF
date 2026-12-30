@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, ExcludeClipRect, FillRect,
     GetWindowDC, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, DT_LEFT,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, TRANSPARENT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_CHECKED, ODS_DISABLED, ODS_GRAYED, ODS_SELECTED,
@@ -268,6 +268,7 @@ pub const IDM_DARK_MODE: usize = 1208;
 pub const IDM_FULLSCREEN: usize = 1209;
 pub const IDM_ROTATE_CCW: usize = 1210;
 pub const IDM_TWO_PAGE: usize = 1211;
+pub const IDM_ORIGINAL_COLORS: usize = 1212;
 
 pub const IDM_PREV_PAGE: usize = 1301;
 pub const IDM_NEXT_PAGE: usize = 1302;
@@ -328,6 +329,7 @@ const VIEW_ITEMS: &[MenuItemSpec] = &[
     SEP,
     MenuItemSpec { id: IDM_SIDEBAR, label: "Bookmarks Sidebar", shortcut: "Ctrl+B" },
     MenuItemSpec { id: IDM_DARK_MODE, label: "Dark Mode", shortcut: "Ctrl+D" },
+    MenuItemSpec { id: IDM_ORIGINAL_COLORS, label: "Original Page Colors", shortcut: "" },
     MenuItemSpec { id: IDM_FULLSCREEN, label: "Fullscreen", shortcut: "F11" },
 ];
 
@@ -385,6 +387,7 @@ pub struct MenuState {
     pub two_page: bool,
     pub sidebar_open: bool,
     pub dark_mode: bool,
+    pub original_colors: bool,
     pub fullscreen: bool,
     pub open_with_registered: bool,
     pub has_image: bool,
@@ -403,6 +406,7 @@ impl MenuState {
             | IDM_SHORTCUTS
             | IDM_ABOUT => true,
             IDM_RECENT_EMPTY => false,
+            IDM_ORIGINAL_COLORS => self.dark_mode,
             IDM_COPY => self.has_selection,
             IDM_COPY_IMAGE => self.has_image,
             IDM_FIND_NEXT | IDM_FIND_PREV => self.has_matches,
@@ -419,6 +423,7 @@ impl MenuState {
             IDM_TWO_PAGE => self.two_page,
             IDM_SIDEBAR => self.has_doc && self.sidebar_open,
             IDM_DARK_MODE => self.dark_mode,
+            IDM_ORIGINAL_COLORS => self.original_colors,
             IDM_FULLSCREEN => self.fullscreen,
             IDM_OPEN_WITH => self.open_with_registered,
             _ => false,
@@ -876,7 +881,11 @@ pub fn draw_menu_item(
             hdc,
             &mut lbl,
             &mut label_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+            DT_LEFT
+                | DT_VCENTER
+                | DT_SINGLELINE
+                | DT_NOPREFIX
+                | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
         );
 
         // Right-aligned keyboard shortcut or page badge
@@ -900,7 +909,7 @@ pub fn draw_menu_item(
                 hdc,
                 &mut sc,
                 &mut sc_rc,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
 

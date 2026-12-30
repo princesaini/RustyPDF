@@ -8,16 +8,17 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetStockObject,
-    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, DEFAULT_GUI_FONT, DT_CENTER,
-    DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FONT_CHARSET, FONT_CLIP_PRECISION,
-    FONT_OUTPUT_PRECISION, FONT_QUALITY, HBRUSH, HFONT, HGDIOBJ, PS_SOLID, TRANSPARENT,
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetMonitorInfoW,
+    GetStockObject, MonitorFromWindow, RoundRect, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, DEFAULT_GUI_FONT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HBRUSH,
+    HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
@@ -176,6 +177,26 @@ unsafe fn draw_themed_button(dis: &DRAWITEMSTRUCT, label: &str, primary: bool, c
     let _ = SelectObject(hdc, old_font);
 }
 
+fn center_on_owner_monitor(owner: HWND, dlg_w: i32, dlg_h: i32) -> (i32, i32) {
+    let mut ow = RECT::default();
+    let _ = unsafe { GetWindowRect(owner, &mut ow) };
+    let mut x = ow.left + ((ow.right - ow.left) - dlg_w) / 2;
+    let mut y = ow.top + ((ow.bottom - ow.top) - dlg_h) / 2;
+    let mon = unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        let w = mi.rcWork;
+        let max_x = (w.right - dlg_w).max(w.left);
+        let max_y = (w.bottom - dlg_h).max(w.top);
+        x = x.clamp(w.left, max_x);
+        y = y.clamp(w.top, max_y);
+    }
+    (x, y)
+}
+
 fn load_app_icon(hinst: HINSTANCE, size_px: i32) -> Option<HICON> {
     unsafe {
         LoadImageW(
@@ -284,10 +305,7 @@ fn run_info_dialog(owner: HWND, title: &str, kind: InfoKind, btn_label: &'static
     let dlg_w = (dw * dpi).round() as i32;
     let dlg_h = (dh * dpi).round() as i32;
 
-    let mut ow = RECT::default();
-    let _ = unsafe { GetWindowRect(owner, &mut ow) };
-    let x = ow.left + ((ow.right - ow.left) - dlg_w) / 2;
-    let y = ow.top + ((ow.bottom - ow.top) - dlg_h) / 2;
+    let (x, y) = center_on_owner_monitor(owner, dlg_w, dlg_h);
 
     let font = make_font(dpi, 13.0, false);
     let font_bold = make_font(dpi, 13.0, true);
@@ -318,8 +336,8 @@ fn run_info_dialog(owner: HWND, title: &str, kind: InfoKind, btn_label: &'static
             class_name,
             PCWSTR(title_w.as_ptr()),
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            x.max(40),
-            y.max(40),
+            x,
+            y,
             dlg_w,
             dlg_h,
             Some(owner),
@@ -582,7 +600,11 @@ unsafe extern "system" fn info_wnd_proc(
                                 hdc,
                                 &mut vt,
                                 &mut vr,
-                                DT_LEFT | DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+                                DT_LEFT
+                                    | DT_SINGLELINE
+                                    | DT_VCENTER
+                                    | DT_NOPREFIX
+                                    | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
                             );
                         }
                         // Path at bottom above button
@@ -610,7 +632,11 @@ unsafe extern "system" fn info_wnd_proc(
                             hdc,
                             &mut pv,
                             &mut pvr,
-                            DT_LEFT | DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_PATH_ELLIPSIS,
+                            DT_LEFT
+                                | DT_SINGLELINE
+                                | DT_VCENTER
+                                | DT_NOPREFIX
+                                | windows::Win32::Graphics::Gdi::DT_PATH_ELLIPSIS,
                         );
                         let _ = SelectObject(hdc, old);
                     }
@@ -638,7 +664,7 @@ unsafe extern "system" fn info_wnd_proc(
                             right: crc.right - pad,
                             bottom: crc.bottom - (56.0 * dpi).round() as i32,
                         };
-                        let _ = DrawTextW(hdc, &mut bt, &mut br, DT_LEFT | DT_WORDBREAK);
+                        let _ = DrawTextW(hdc, &mut bt, &mut br, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
                         let _ = SelectObject(hdc, old);
                     }
                 }
@@ -736,6 +762,7 @@ fn format_file_size(bytes: u64) -> String {
 
 struct PasswordState {
     edit: HWND,
+    cancel_btn: HWND,
     ok: bool,
     value: String,
     font: HFONT,
@@ -761,7 +788,7 @@ pub fn prompt_password(owner: HWND, retry: bool, theme: &Theme) -> Option<String
     let wc = WNDCLASSW {
         lpfnWndProc: Some(pwd_wnd_proc),
         hInstance: hinst,
-        hbrBackground: bg_brush,
+        hbrBackground: HBRUSH::default(),
         lpszClassName: class_name,
         ..Default::default()
     };
@@ -772,16 +799,14 @@ pub fn prompt_password(owner: HWND, retry: bool, theme: &Theme) -> Option<String
     let dpi = (unsafe { GetDpiForWindow(owner) }.max(96) as f32) / 96.0;
     let dlg_w = (390.0 * dpi).round() as i32;
     let dlg_h = (170.0 * dpi).round() as i32;
-    let mut ow = RECT::default();
-    let _ = unsafe { GetWindowRect(owner, &mut ow) };
-    let x = ow.left + ((ow.right - ow.left) - dlg_w) / 2;
-    let y = ow.top + ((ow.bottom - ow.top) - dlg_h) / 2;
+    let (x, y) = center_on_owner_monitor(owner, dlg_w, dlg_h);
 
     let font = make_font(dpi, 13.0, false);
     let font_bold = make_font(dpi, 13.0, true);
 
     let mut state = Box::new(PasswordState {
         edit: HWND::default(),
+        cancel_btn: HWND::default(),
         ok: false,
         value: String::new(),
         font,
@@ -804,8 +829,8 @@ pub fn prompt_password(owner: HWND, retry: bool, theme: &Theme) -> Option<String
             class_name,
             title,
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            x.max(40),
-            y.max(40),
+            x,
+            y,
             dlg_w,
             dlg_h,
             Some(owner),
@@ -925,6 +950,7 @@ pub fn prompt_password(owner: HWND, retry: bool, theme: &Theme) -> Option<String
             Some(hinst),
             None,
         ) {
+            state.cancel_btn = b;
             SendMessageW(b, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }
 
@@ -935,7 +961,8 @@ pub fn prompt_password(owner: HWND, retry: bool, theme: &Theme) -> Option<String
         while !state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_KEYDOWN {
                 if msg.wParam.0 == 0x0D {
-                    capture_and_close(dlg, &mut state, true);
+                    let on_cancel = !state.cancel_btn.0.is_null() && GetFocus() == state.cancel_btn;
+                    capture_and_close(dlg, &mut state, !on_cancel);
                     continue;
                 } else if msg.wParam.0 == 0x1B {
                     capture_and_close(dlg, &mut state, false);
@@ -987,6 +1014,17 @@ unsafe extern "system" fn pwd_wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PasswordState;
     match msg {
         WM_CREATE => LRESULT(0),
+        windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND => {
+            if !ptr.is_null() {
+                let s = &*ptr;
+                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+                let mut crc = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut crc);
+                FillRect(hdc, &crc, s.bg_brush);
+                return LRESULT(1);
+            }
+            LRESULT(1)
+        }
         WM_CTLCOLORSTATIC => {
             if !ptr.is_null() {
                 let s = &*ptr;

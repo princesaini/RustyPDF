@@ -3,8 +3,8 @@
 //! Only binds the exact C functions needed by RustyPDF.
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-use std::ffi::{c_char, c_double, c_int, c_ulong, c_ushort, c_void, CString};
-use std::path::{Path, PathBuf};
+use std::ffi::{c_char, c_double, c_int, c_uchar, c_ulong, c_ushort, c_void, CString};
+use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -18,8 +18,26 @@ pub type FPDF_DEST = *mut c_void;
 pub type FPDF_ACTION = *mut c_void;
 pub type FPDF_LINK = *mut c_void;
 pub type FPDF_PAGEOBJECT = *mut c_void;
+pub type FPDF_FORMHANDLE = *mut c_void;
 pub type FPDF_BOOL = c_int;
 pub type FPDF_DWORD = c_ulong;
+
+/// Pinned zero-callback FPDF_FORMFILLINFO (version 1). Over-sized and 8-byte aligned so all
+/// PDFium v1/v2 callback fields are safely NULL.
+#[repr(C, align(8))]
+pub struct FormFillInfo {
+    pub version: c_int,
+    _zeros: [u8; 508],
+}
+
+impl FormFillInfo {
+    pub fn new() -> Self {
+        Self {
+            version: 1,
+            _zeros: [0u8; 508],
+        }
+    }
+}
 
 pub const FPDF_PAGEOBJ_IMAGE: c_int = 3;
 pub const FPDF_PAGEOBJ_FORM: c_int = 5;
@@ -59,10 +77,17 @@ pub struct FS_RECTF {
     pub bottom: f32,
 }
 
-// Kernel32 imports solely for LoadLibraryW / GetProcAddress (avoids extra crate overhead here).
+// Kernel32 imports solely for safe LoadLibraryExW / GetProcAddress (avoids extra crate overhead).
+const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
 #[link(name = "kernel32")]
 extern "system" {
-    fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+    fn LoadLibraryExW(
+        lpLibFileName: *const u16,
+        hFile: *mut c_void,
+        dwFlags: u32,
+    ) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *mut c_void;
     fn FreeLibrary(hLibModule: *mut c_void) -> c_int;
 }
@@ -176,6 +201,23 @@ pub struct PdfiumApi {
     pub bitmap_get_height: unsafe extern "C" fn(FPDF_BITMAP) -> c_int,
     pub bitmap_get_stride: unsafe extern "C" fn(FPDF_BITMAP) -> c_int,
     pub bitmap_get_format: unsafe extern "C" fn(FPDF_BITMAP) -> c_int,
+    pub init_form_fill_env:
+        unsafe extern "C" fn(FPDF_DOCUMENT, *mut FormFillInfo) -> FPDF_FORMHANDLE,
+    pub exit_form_fill_env: unsafe extern "C" fn(FPDF_FORMHANDLE),
+    pub ffl_draw: unsafe extern "C" fn(
+        FPDF_FORMHANDLE,
+        FPDF_BITMAP,
+        FPDF_PAGE,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+    ),
+    pub form_on_after_load_page: unsafe extern "C" fn(FPDF_PAGE, FPDF_FORMHANDLE),
+    pub form_on_before_close_page: unsafe extern "C" fn(FPDF_PAGE, FPDF_FORMHANDLE),
+    pub set_form_field_highlight_alpha: unsafe extern "C" fn(FPDF_FORMHANDLE, c_uchar),
 }
 
 unsafe impl Send for PdfiumApi {}
@@ -191,31 +233,42 @@ impl PdfiumApi {
         }
     }
 
-    fn candidate_paths() -> Vec<PathBuf> {
-        let mut paths = Vec::with_capacity(3);
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                paths.push(dir.join("pdfium.dll"));
-            }
-        }
-        paths.push(PathBuf::from("pdfium.dll"));
-        paths
-    }
-
     fn load_module() -> Result<*mut c_void, String> {
-        for path in Self::candidate_paths() {
-            let wide: Vec<u16> = path
-                .as_os_str()
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let h = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if !h.is_null() {
-                return Ok(h);
-            }
+        // Security: load ONLY the full path beside RustyPDF.exe with restricted search flags
+        // to prevent DLL planting from the current working directory (e.g. a PDF's folder).
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Could not determine RustyPDF.exe path: {e}"))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| "Could not determine RustyPDF.exe directory.".to_string())?;
+        let dll_path = dir.join("pdfium.dll");
+        if !dll_path.is_file() {
+            return Err(format!(
+                "Could not find pdfium.dll at {}. Place pdfium.dll next to RustyPDF.exe.",
+                dll_path.display()
+            ));
         }
-        Err("Could not find pdfium.dll. Place pdfium.dll next to RustyPDF.exe.".to_string())
+        let wide: Vec<u16> = dll_path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if h.is_null() {
+            Err(format!(
+                "Failed to load pdfium.dll from {}. Ensure it is a valid x64 PDFium binary.",
+                dll_path.display()
+            ))
+        } else {
+            Ok(h)
+        }
     }
 
     fn sym<T>(module: *mut c_void, name: &str) -> Result<T, String> {
@@ -292,6 +345,12 @@ impl PdfiumApi {
                 bitmap_get_height: Self::sym(module, "FPDFBitmap_GetHeight")?,
                 bitmap_get_stride: Self::sym(module, "FPDFBitmap_GetStride")?,
                 bitmap_get_format: Self::sym(module, "FPDFBitmap_GetFormat")?,
+                init_form_fill_env: Self::sym(module, "FPDFDOC_InitFormFillEnvironment")?,
+                exit_form_fill_env: Self::sym(module, "FPDFDOC_ExitFormFillEnvironment")?,
+                ffl_draw: Self::sym(module, "FPDF_FFLDraw")?,
+                form_on_after_load_page: Self::sym(module, "FORM_OnAfterLoadPage")?,
+                form_on_before_close_page: Self::sym(module, "FORM_OnBeforeClosePage")?,
+                set_form_field_highlight_alpha: Self::sym(module, "FPDF_SetFormFieldHighlightAlpha")?,
             })
         })();
         match res {

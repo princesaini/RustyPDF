@@ -14,7 +14,7 @@ mod ui;
 
 use app::{App, DeferredAction};
 use dialog::{pick_pdf_file, prompt_password, show_about, show_error, show_properties, show_shortcuts};
-use document::Document;
+use document::{Document, OpenError};
 use menu::{menu_item_rect, show_context_menu, show_popup_menu, MENU_BAR_HEIGHT, TOP_MENUS};
 use pdfium::{describe_error, FPDF_ERR_PASSWORD};
 use print::print_document;
@@ -29,11 +29,13 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, LoadCursorW, LoadImageW, RegisterClassExW, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON,
-    IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SW_SHOW, SW_SHOWMAXIMIZED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, LoadCursorW, LoadImageW,
+    RegisterClassExW, SetWindowLongPtrW, SetWindowPlacement, ShowWindow, TranslateMessage,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON, IDC_ARROW,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SW_SHOWNORMAL, SW_SHOW, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW,
 };
 
 fn open_path_modal(hwnd: HWND, app_cell: &RefCell<App>, path: &Path, restore: Option<(usize, f32, i32, bool)>) {
@@ -42,7 +44,7 @@ fn open_path_modal(hwnd: HWND, app_cell: &RefCell<App>, path: &Path, restore: Op
     let doc = loop {
         match Document::open(path, password.as_deref()) {
             Ok(d) => break d,
-            Err(code) if code == FPDF_ERR_PASSWORD => {
+            Err(OpenError::Pdfium(code)) if code == FPDF_ERR_PASSWORD => {
                 let theme = app_cell.borrow().theme;
                 match prompt_password(hwnd, retry, &theme) {
                     Some(pwd) => {
@@ -52,9 +54,14 @@ fn open_path_modal(hwnd: HWND, app_cell: &RefCell<App>, path: &Path, restore: Op
                     None => return,
                 }
             }
-            Err(code) => {
+            Err(OpenError::Pdfium(code)) => {
                 let theme = app_cell.borrow().theme;
                 show_error(hwnd, "RustyPDF — Unable to Open File", describe_error(code), &theme);
+                return;
+            }
+            Err(OpenError::Load(msg)) => {
+                let theme = app_cell.borrow().theme;
+                show_error(hwnd, "RustyPDF — PDF Engine Error", &msg, &theme);
                 return;
             }
         }
@@ -131,9 +138,20 @@ fn run_deferred(hwnd: HWND, app_cell: &RefCell<App>, action: DeferredAction) {
         }
         DeferredAction::Print => {
             // Borrow immutably during modal PrintDlgW so doc handle stays alive and pinned.
-            let app = app_cell.borrow();
-            if let Some(doc) = app.document() {
-                print_document(hwnd, doc, app.current_page(), app.rotate());
+            let res = {
+                let app = app_cell.borrow();
+                app.document()
+                    .map(|doc| print_document(hwnd, doc, app.current_page(), app.rotate()))
+            };
+            if let Some(Err(e)) = res {
+                let theme = app_cell.borrow().theme;
+                show_error(hwnd, "RustyPDF — Print Error", &e, &theme);
+            }
+        }
+        DeferredAction::Exit => {
+            // DestroyWindow runs after RefMut<App> is dropped so WM_DESTROY saves state and quits cleanly.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
             }
         }
         DeferredAction::SetDefaultApp => match assoc::open_default_apps_settings() {
@@ -254,24 +272,22 @@ fn main() {
     let default_w = (960.0 * dpi_scale).round() as i32;
     let default_h = (700.0 * dpi_scale).round() as i32;
 
-    // Validate saved window rect is still visible on a connected monitor.
-    let (init_x, init_y, init_w, init_h) = match config.win_rect {
-        Some((x, y, w, h)) => {
-            let r = RECT {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            };
-            let on_screen = unsafe { !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid() };
-            if on_screen && w >= 320 && h >= 240 {
-                (x, y, w, h)
-            } else {
-                (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h)
-            }
+    // Restore saved window rect via SetWindowPlacement so workspace coordinates never drift
+    // on systems with a top or left taskbar.
+    let saved_wp_rect = config.win_rect.and_then(|(x, y, w, h)| {
+        let r = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        let on_screen = unsafe { !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid() };
+        if on_screen && w >= 320 && h >= 240 {
+            Some(r)
+        } else {
+            None
         }
-        None => (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h),
-    };
+    });
     let start_fullscreen = config.fullscreen;
     let start_maximized = config.maximized;
 
@@ -280,11 +296,11 @@ fn main() {
             Default::default(),
             class_name,
             w!("RustyPDF"),
-            WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN,
-            init_x,
-            init_y,
-            init_w,
-            init_h,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            default_w,
+            default_h,
             None,
             None,
             Some(hinst),
@@ -297,6 +313,24 @@ fn main() {
             return;
         }
     };
+
+    if let Some(r) = saved_wp_rect {
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+            wp.rcNormalPosition = r;
+            wp.showCmd = if start_maximized && !start_fullscreen {
+                SW_SHOWMAXIMIZED.0 as u32
+            } else {
+                SW_SHOWNORMAL.0 as u32
+            };
+            unsafe {
+                let _ = SetWindowPlacement(hwnd, &wp);
+            }
+        }
+    }
 
     let app = match App::new(hwnd, config) {
         Ok(a) => a,

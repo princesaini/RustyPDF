@@ -1,14 +1,107 @@
 use crate::pdfium::{
-    FS_RECTF, FS_SIZEF, FPDF_ANNOT, FPDF_BITMAP_BGR, FPDF_BITMAP_BGRA, FPDF_BITMAP_BGRA_PREMUL,
-    FPDF_BITMAP_BGRX, FPDF_BITMAP_GRAY, FPDF_BOOKMARK, FPDF_DOCUMENT, FPDF_LCD_TEXT, FPDF_LINK,
-    FPDF_PAGE, FPDF_PAGEOBJECT, FPDF_PAGEOBJ_FORM, FPDF_PAGEOBJ_IMAGE, FPDF_TEXTPAGE,
-    PDFACTION_GOTO, PDFACTION_URI, PdfiumApi,
+    FormFillInfo, FS_RECTF, FS_SIZEF, FPDF_ANNOT, FPDF_BITMAP_BGR, FPDF_BITMAP_BGRA,
+    FPDF_BITMAP_BGRA_PREMUL, FPDF_BITMAP_BGRX, FPDF_BITMAP_GRAY, FPDF_BOOKMARK, FPDF_DOCUMENT,
+    FPDF_FORMHANDLE, FPDF_LCD_TEXT, FPDF_LINK, FPDF_PAGE, FPDF_PAGEOBJECT, FPDF_PAGEOBJ_FORM,
+    FPDF_PAGEOBJ_IMAGE, FPDF_TEXTPAGE, PDFACTION_GOTO, PDFACTION_URI, PdfiumApi,
 };
 use crate::theme::invert_bgrx_soft;
 use std::collections::VecDeque;
 use std::ffi::{c_double, c_int, c_ulong, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
+
+const DEV_SCALE: c_int = 1_000_000;
+const DEV_SCALE_F: f64 = 1_000_000.0;
+
+#[derive(Debug)]
+pub enum OpenError {
+    Load(String),
+    Pdfium(c_ulong),
+}
+
+/// Exact affine mapping from PDF page-space points -> normalized (0..1) top-left coords at
+/// user rotation 0, computed directly from PDFium's `FPDF_PageToDevice` (handles intrinsic
+/// `/Rotate`, CropBox origin, and MediaBox offsets identically to PDFium's renderer).
+#[derive(Clone, Copy, Debug)]
+struct PageTransform {
+    /// Output at PDF point (0, 0)
+    ox: f64,
+    oy: f64,
+    /// Delta per 1 pt in PDF X
+    xx: f64,
+    yx: f64,
+    /// Delta per 1 pt in PDF Y
+    xy: f64,
+    yy: f64,
+}
+
+impl PageTransform {
+    unsafe fn from_page(api: &PdfiumApi, page: FPDF_PAGE) -> Self {
+        let mut x0: c_int = 0;
+        let mut y0: c_int = 0;
+        let mut x1: c_int = 0;
+        let mut y1: c_int = 0;
+        let mut x2: c_int = 0;
+        let mut y2: c_int = 0;
+        let ok0 = (api.page_to_device)(page, 0, 0, DEV_SCALE, DEV_SCALE, 0, 0.0, 0.0, &mut x0, &mut y0);
+        let ok1 = (api.page_to_device)(
+            page, 0, 0, DEV_SCALE, DEV_SCALE, 0, 1000.0, 0.0, &mut x1, &mut y1,
+        );
+        let ok2 = (api.page_to_device)(
+            page, 0, 0, DEV_SCALE, DEV_SCALE, 0, 0.0, 1000.0, &mut x2, &mut y2,
+        );
+        if ok0 == 0 || ok1 == 0 || ok2 == 0 {
+            let pw = (api.get_page_width_f)(page).max(1.0) as f64;
+            let ph = (api.get_page_height_f)(page).max(1.0) as f64;
+            return Self {
+                ox: 0.0,
+                oy: 1.0,
+                xx: 1.0 / pw,
+                yx: 0.0,
+                xy: 0.0,
+                yy: -1.0 / ph,
+            };
+        }
+        Self {
+            ox: x0 as f64 / DEV_SCALE_F,
+            oy: y0 as f64 / DEV_SCALE_F,
+            xx: (x1 - x0) as f64 / (DEV_SCALE_F * 1000.0),
+            yx: (y1 - y0) as f64 / (DEV_SCALE_F * 1000.0),
+            xy: (x2 - x0) as f64 / (DEV_SCALE_F * 1000.0),
+            yy: (y2 - y0) as f64 / (DEV_SCALE_F * 1000.0),
+        }
+    }
+
+    #[inline]
+    fn map_point(&self, px: f64, py: f64) -> (f32, f32) {
+        let nx = self.ox + px * self.xx + py * self.xy;
+        let ny = self.oy + px * self.yx + py * self.yy;
+        (nx as f32, ny as f32)
+    }
+
+    fn rect_to_norm(&self, r: PdfRect, rotate: i32) -> (f32, f32, f32, f32) {
+        let (ax, ay) = self.map_point(r.left, r.bottom);
+        let (bx, by) = self.map_point(r.right, r.top);
+        let (cx, cy) = self.map_point(r.left, r.top);
+        let (dx, dy) = self.map_point(r.right, r.bottom);
+        let x0 = ax.min(bx).min(cx).min(dx);
+        let y0 = ay.min(by).min(cy).min(dy);
+        let x1 = ax.max(bx).max(cx).max(dx);
+        let y1 = ay.max(by).max(cy).max(dy);
+        rotate_norm_rect(x0, y0, x1, y1, rotate)
+    }
+}
+
+#[inline]
+fn rotate_norm_rect(nx0: f32, ny0: f32, nx1: f32, ny1: f32, rotate: i32) -> (f32, f32, f32, f32) {
+    let (x0, y0, x1, y1) = match rotate & 3 {
+        1 => (1.0 - ny1, nx0, 1.0 - ny0, nx1),
+        2 => (1.0 - nx1, 1.0 - ny1, 1.0 - nx0, 1.0 - ny0),
+        3 => (ny0, 1.0 - nx1, ny1, 1.0 - nx0),
+        _ => (nx0, ny0, nx1, ny1),
+    };
+    (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+}
 
 /// A PDF rectangle in page-space coordinates (PDF points, origin bottom-left).
 #[derive(Clone, Copy, Debug)]
@@ -20,23 +113,15 @@ pub struct PdfRect {
 }
 
 impl PdfRect {
-    /// Convert this PDF-space rect into normalized (0..1) top-left-origin coords
-    /// accounting for page rotation (0, 1=90°CW, 2=180°, 3=270°CW).
-    pub fn to_norm(self, page_w: f32, page_h: f32, rotate: i32) -> (f32, f32, f32, f32) {
+    /// Fallback normalized conversion when no `PageTransform` is available.
+    fn to_norm_fallback(self, page_w: f32, page_h: f32, rotate: i32) -> (f32, f32, f32, f32) {
         let pw = page_w.max(1.0) as f64;
         let ph = page_h.max(1.0) as f64;
         let nx0 = (self.left / pw) as f32;
         let nx1 = (self.right / pw) as f32;
         let ny0 = (1.0 - self.top / ph) as f32;
         let ny1 = (1.0 - self.bottom / ph) as f32;
-
-        let (x0, y0, x1, y1) = match rotate & 3 {
-            1 => (1.0 - ny1, nx0, 1.0 - ny0, nx1),
-            2 => (1.0 - nx1, 1.0 - ny1, 1.0 - nx0, 1.0 - ny0),
-            3 => (ny0, 1.0 - nx1, ny1, 1.0 - nx0),
-            _ => (nx0, ny0, nx1, ny1),
-        };
-        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+        rotate_norm_rect(nx0.min(nx1), ny0.min(ny1), nx0.max(nx1), ny0.max(ny1), rotate)
     }
 }
 
@@ -96,20 +181,30 @@ struct CachedLinks {
 pub struct Document {
     api: &'static PdfiumApi,
     handle: FPDF_DOCUMENT,
+    /// Pinned for the lifetime of `form_handle` (PDFium holds a raw pointer to it).
+    _form_info: Box<FormFillInfo>,
+    form_handle: FPDF_FORMHANDLE,
     /// Only populated if we had to fall back to `FPDF_LoadMemDocument` (e.g. non-ASCII path).
     _backing_bytes: Option<Vec<u8>>,
     pub path: PathBuf,
     pub title: String,
     pub page_sizes: Vec<(f32, f32)>,
+    page_transforms: Vec<Option<PageTransform>>,
     pub bookmarks: Vec<Bookmark>,
     text_cache: VecDeque<CachedTextPage>,
     link_cache: VecDeque<CachedLinks>,
 }
 
 impl Document {
-    pub fn open(path: &Path, password: Option<&str>) -> Result<Self, c_ulong> {
-        let api = PdfiumApi::global().map_err(|_| 1 as c_ulong)?;
-        let (handle, backing) = api.load_file(path, password)?;
+    pub fn open(path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
+        let api = PdfiumApi::global().map_err(|e| OpenError::Load(e.to_string()))?;
+        let (handle, backing) = api.load_file(path, password).map_err(OpenError::Pdfium)?;
+
+        let mut form_info = Box::new(FormFillInfo::new());
+        let form_handle = unsafe { (api.init_form_fill_env)(handle, &mut *form_info) };
+        if !form_handle.is_null() {
+            unsafe { (api.set_form_field_highlight_alpha)(form_handle, 0) };
+        }
 
         let count = unsafe { (api.get_page_count)(handle) }.max(0) as usize;
         let mut page_sizes = Vec::with_capacity(count);
@@ -130,14 +225,38 @@ impl Document {
         Ok(Self {
             api,
             handle,
+            _form_info: form_info,
+            form_handle,
             _backing_bytes: backing,
             path: path.to_path_buf(),
             title,
             page_sizes,
+            page_transforms: vec![None; count],
             bookmarks,
             text_cache: VecDeque::with_capacity(MAX_TEXT_CACHE),
             link_cache: VecDeque::with_capacity(MAX_LINK_CACHE),
         })
+    }
+
+    #[inline]
+    fn record_transform(&mut self, page_index: usize, page: FPDF_PAGE) {
+        if let Some(slot) = self.page_transforms.get_mut(page_index) {
+            if slot.is_none() {
+                *slot = Some(unsafe { PageTransform::from_page(self.api, page) });
+            }
+        }
+    }
+
+    /// Convert a PDF-space rect on `page_index` into normalized (0..1) top-left coords
+    /// accounting for intrinsic `/Rotate`, CropBox origin, and user `rotate`.
+    #[inline]
+    pub fn rect_to_norm(&self, page_index: usize, r: PdfRect, rotate: i32) -> (f32, f32, f32, f32) {
+        if let Some(Some(t)) = self.page_transforms.get(page_index) {
+            t.rect_to_norm(r, rotate)
+        } else {
+            let (pw, ph) = self.page_sizes.get(page_index).copied().unwrap_or((612.0, 792.0));
+            r.to_norm_fallback(pw, ph, rotate)
+        }
     }
 
     fn read_meta(api: &'static PdfiumApi, doc: FPDF_DOCUMENT, key: &str) -> String {
@@ -270,28 +389,43 @@ impl Document {
         self.api
     }
 
-    /// Render a single page into a freshly allocated BGRx pixel buffer (`width * height * 4`).
-    pub fn render_page_bgrx(
+    /// Render a full page or sub-tile into a freshly allocated BGRx pixel buffer (`tile_w * tile_h * 4`).
+    /// Includes annotations and filled AcroForm widgets (via `FPDF_FFLDraw`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_region_bgrx(
         &self,
         page_index: usize,
-        width: u32,
-        height: u32,
+        full_w: u32,
+        full_h: u32,
+        tile_x: u32,
+        tile_y: u32,
+        tile_w: u32,
+        tile_h: u32,
         rotate: i32,
         dark_mode: bool,
+        invert_colors: bool,
     ) -> Option<Vec<u8>> {
-        if page_index >= self.page_count() || width == 0 || height == 0 {
+        if page_index >= self.page_count() || tile_w == 0 || tile_h == 0 || full_w == 0 || full_h == 0 {
             return None;
         }
-        let w = c_int::try_from(width).ok()?;
-        let h = c_int::try_from(height).ok()?;
-        let stride = (width as usize).checked_mul(4)?;
+        let w = c_int::try_from(tile_w).ok()?;
+        let h = c_int::try_from(tile_h).ok()?;
+        let fw = c_int::try_from(full_w).ok()?;
+        let fh = c_int::try_from(full_h).ok()?;
+        let sx = -(c_int::try_from(tile_x).ok()?);
+        let sy = -(c_int::try_from(tile_y).ok()?);
+        let stride = (tile_w as usize).checked_mul(4)?;
         let stride_i32 = c_int::try_from(stride).ok()?;
-        let byte_len = stride.checked_mul(height as usize)?;
+        let byte_len = stride.checked_mul(tile_h as usize)?;
         let mut pixels = vec![0xFFu8; byte_len];
 
         let page = unsafe { (self.api.load_page)(self.handle, page_index as c_int) };
         if page.is_null() {
             return None;
+        }
+
+        if !self.form_handle.is_null() {
+            unsafe { (self.api.form_on_after_load_page)(page, self.form_handle) };
         }
 
         let bmp = unsafe {
@@ -304,27 +438,29 @@ impl Document {
             )
         };
         if !bmp.is_null() {
+            let flags = FPDF_ANNOT | FPDF_LCD_TEXT;
             unsafe {
                 (self.api.bitmap_fill_rect)(bmp, 0, 0, w, h, 0xFFFFFFFF);
-                (self.api.render_page_bitmap)(
-                    bmp,
-                    page,
-                    0,
-                    0,
-                    w,
-                    h,
-                    rotate & 3,
-                    FPDF_ANNOT | FPDF_LCD_TEXT,
-                );
+                (self.api.render_page_bitmap)(bmp, page, sx, sy, fw, fh, rotate & 3, flags);
+                if !self.form_handle.is_null() {
+                    (self.api.ffl_draw)(self.form_handle, bmp, page, sx, sy, fw, fh, rotate & 3, flags);
+                }
                 (self.api.bitmap_destroy)(bmp);
             }
         }
+        if !self.form_handle.is_null() {
+            unsafe { (self.api.form_on_before_close_page)(page, self.form_handle) };
+        }
         unsafe { (self.api.close_page)(page) };
 
-        if dark_mode {
+        if dark_mode && invert_colors {
             invert_bgrx_soft(&mut pixels);
         }
         Some(pixels)
+    }
+
+    pub fn form_handle(&self) -> FPDF_FORMHANDLE {
+        self.form_handle
     }
 
     fn ensure_text_page(&mut self, page_index: usize) -> Option<&CachedTextPage> {
@@ -351,6 +487,7 @@ impl Document {
             unsafe { (self.api.close_page)(page) };
             return None;
         }
+        self.record_transform(page_index, page);
         let char_count = unsafe { (self.api.text_count_chars)(text_page) }.max(0);
 
         while self.text_cache.len() >= MAX_TEXT_CACHE {
@@ -370,7 +507,8 @@ impl Document {
         self.text_cache.front()
     }
 
-    /// Hit-test a normalized (0..1) top-left-origin point on `page_index` to a character index.
+    /// Hit-test a normalized (0..1) top-left-origin point on `page_index` to a character index
+    /// using PDFium's `FPDF_DeviceToPage` (handles `/Rotate` and CropBox offsets accurately).
     pub fn char_index_at_norm(
         &mut self,
         page_index: usize,
@@ -379,10 +517,19 @@ impl Document {
         rotate: i32,
         tolerance_pts: f64,
     ) -> Option<i32> {
-        let (pw, ph) = self.page_sizes.get(page_index).copied()?;
-        let (px, py) = norm_to_pdf(nx, ny, pw, ph, rotate);
         let api = self.api;
         let entry = self.ensure_text_page(page_index)?;
+        let dx = (nx as f64 * DEV_SCALE_F).round() as c_int;
+        let dy = (ny as f64 * DEV_SCALE_F).round() as c_int;
+        let (mut px, mut py) = (0.0 as c_double, 0.0 as c_double);
+        if unsafe {
+            (api.device_to_page)(
+                entry.page, 0, 0, DEV_SCALE, DEV_SCALE, rotate & 3, dx, dy, &mut px, &mut py,
+            )
+        } == 0
+        {
+            return None;
+        }
         let idx = unsafe {
             (api.text_get_char_index_at_pos)(
                 entry.text_page,
@@ -499,6 +646,7 @@ impl Document {
         if page.is_null() {
             return;
         }
+        self.record_transform(page_index, page);
         let tp = unsafe { (api.text_load_page)(page) };
         if !tp.is_null() {
             let sch = unsafe { (api.text_find_start)(tp, query_utf16.as_ptr(), 0, 0) };
@@ -555,6 +703,7 @@ impl Document {
             let api = self.api;
             let page = unsafe { (api.load_page)(self.handle, page_index as c_int) };
             if !page.is_null() {
+                self.record_transform(page_index, page);
                 let mut pos: c_int = 0;
                 let mut link: FPDF_LINK = ptr::null_mut();
                 while unsafe { (api.link_enumerate)(page, &mut pos, &mut link) } != 0 {
@@ -588,16 +737,23 @@ impl Document {
 
     /// Returns `true` if a PDF image object exists under normalized page coords `(nx, ny)`.
     pub fn has_image_at_norm(&self, page_index: usize, nx: f32, ny: f32, rotate: i32) -> bool {
-        let Some(&(pw, ph)) = self.page_sizes.get(page_index) else {
+        if page_index >= self.page_count() {
             return false;
-        };
-        let (px, py) = norm_to_pdf(nx, ny, pw, ph, rotate);
+        }
         let api = self.api;
         let page = unsafe { (api.load_page)(self.handle, page_index as c_int) };
         if page.is_null() {
             return false;
         }
-        let found = Self::find_image_obj_on_page(api, page, px as f32, py as f32).is_some();
+        let dx = (nx as f64 * DEV_SCALE_F).round() as c_int;
+        let dy = (ny as f64 * DEV_SCALE_F).round() as c_int;
+        let (mut px, mut py) = (0.0 as c_double, 0.0 as c_double);
+        let ok = unsafe {
+            (api.device_to_page)(
+                page, 0, 0, DEV_SCALE, DEV_SCALE, rotate & 3, dx, dy, &mut px, &mut py,
+            )
+        };
+        let found = ok != 0 && Self::find_image_obj_on_page(api, page, px as f32, py as f32).is_some();
         unsafe { (api.close_page)(page) };
         found
     }
@@ -611,8 +767,9 @@ impl Document {
         ny: f32,
         rotate: i32,
     ) -> Option<(u32, u32, Vec<u8>)> {
-        let &(pw, ph) = self.page_sizes.get(page_index)?;
-        let (px, py) = norm_to_pdf(nx, ny, pw, ph, rotate);
+        if page_index >= self.page_count() {
+            return None;
+        }
         let api = self.api;
         let page = unsafe { (api.load_page)(self.handle, page_index as c_int) };
         if page.is_null() {
@@ -620,6 +777,17 @@ impl Document {
         }
 
         let result = (|| {
+            let dx = (nx as f64 * DEV_SCALE_F).round() as c_int;
+            let dy = (ny as f64 * DEV_SCALE_F).round() as c_int;
+            let (mut px, mut py) = (0.0 as c_double, 0.0 as c_double);
+            if unsafe {
+                (api.device_to_page)(
+                    page, 0, 0, DEV_SCALE, DEV_SCALE, rotate & 3, dx, dy, &mut px, &mut py,
+                )
+            } == 0
+            {
+                return None;
+            }
             let obj = Self::find_image_obj_on_page(api, page, px as f32, py as f32)?;
             // Prefer rendered bitmap (applies PDF colorspace/masks/ICC); fall back to raw bitmap.
             let mut bmp = unsafe { (api.image_obj_get_rendered_bitmap)(self.handle, page, obj) };
@@ -835,6 +1003,10 @@ impl Drop for Document {
                 (self.api.close_page)(entry.page);
             }
         }
+        if !self.form_handle.is_null() {
+            unsafe { (self.api.exit_form_fill_env)(self.form_handle) };
+            self.form_handle = ptr::null_mut();
+        }
         if !self.handle.is_null() {
             unsafe { (self.api.close_document)(self.handle) };
             self.handle = ptr::null_mut();
@@ -842,15 +1014,38 @@ impl Drop for Document {
     }
 }
 
-fn norm_to_pdf(nx: f32, ny: f32, page_w: f32, page_h: f32, rotate: i32) -> (f64, f64) {
-    let (ux, uy) = match rotate & 3 {
-        1 => (ny, 1.0 - nx),
-        2 => (1.0 - nx, 1.0 - ny),
-        3 => (1.0 - ny, nx),
-        _ => (nx, ny),
-    };
-    (
-        (ux * page_w) as f64,
-        ((1.0 - uy) * page_h) as f64,
-    )
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_norm_rect_all_orientations() {
+        let (x0, y0, x1, y1) = rotate_norm_rect(0.1, 0.2, 0.3, 0.4, 0);
+        assert!((x0 - 0.1).abs() < 1e-6 && (y0 - 0.2).abs() < 1e-6);
+        assert!((x1 - 0.3).abs() < 1e-6 && (y1 - 0.4).abs() < 1e-6);
+
+        let (rx0, ry0, rx1, ry1) = rotate_norm_rect(0.1, 0.2, 0.3, 0.4, 1);
+        assert!((rx0 - 0.6).abs() < 1e-6 && (ry0 - 0.1).abs() < 1e-6);
+        assert!((rx1 - 0.8).abs() < 1e-6 && (ry1 - 0.3).abs() < 1e-6);
+
+        let (hx0, hy0, hx1, hy1) = rotate_norm_rect(0.1, 0.2, 0.3, 0.4, 2);
+        assert!((hx0 - 0.7).abs() < 1e-6 && (hy0 - 0.6).abs() < 1e-6);
+        assert!((hx1 - 0.9).abs() < 1e-6 && (hy1 - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn page_transform_handles_cropbox_offset() {
+        // Simulate a 612x792 page whose CropBox starts at (50, 50)
+        let t = PageTransform {
+            ox: -50.0 / 612.0,
+            oy: 1.0 + 50.0 / 792.0,
+            xx: 1.0 / 612.0,
+            yx: 0.0,
+            xy: 0.0,
+            yy: -1.0 / 792.0,
+        };
+        let (nx, ny) = t.map_point(100.0, 742.0);
+        assert!((nx - 50.0 / 612.0).abs() < 1e-5);
+        assert!((ny - 100.0 / 792.0).abs() < 1e-5);
+    }
 }

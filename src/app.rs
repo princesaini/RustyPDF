@@ -7,10 +7,10 @@ use crate::menu::{
     draw_menu_bar, draw_menu_item, hit_test_menu_bar, measure_menu_item, MenuState, IDM_ABOUT,
     IDM_ACTUAL_SIZE, IDM_CLOSE, IDM_COPY, IDM_COPY_IMAGE, IDM_DARK_MODE, IDM_EXIT, IDM_FIND,
     IDM_FIND_NEXT, IDM_FIND_PREV, IDM_FIRST_PAGE, IDM_FIT_PAGE, IDM_FIT_WIDTH, IDM_FULLSCREEN,
-    IDM_LAST_PAGE, IDM_NEXT_PAGE, IDM_OPEN, IDM_OPEN_WITH, IDM_PREV_PAGE, IDM_PRINT,
-    IDM_PROPERTIES, IDM_RECENT_BASE, IDM_RECENT_CLEAR, IDM_RECENT_END, IDM_RELOAD, IDM_ROTATE_CCW,
-    IDM_ROTATE_CW, IDM_SELECT_ALL, IDM_SET_DEFAULT, IDM_SHORTCUTS, IDM_SIDEBAR, IDM_TWO_PAGE,
-    IDM_ZOOM_IN, IDM_ZOOM_OUT, MENU_BAR_HEIGHT, TOP_MENUS,
+    IDM_LAST_PAGE, IDM_NEXT_PAGE, IDM_OPEN, IDM_OPEN_WITH, IDM_ORIGINAL_COLORS, IDM_PREV_PAGE,
+    IDM_PRINT, IDM_PROPERTIES, IDM_RECENT_BASE, IDM_RECENT_CLEAR, IDM_RECENT_END, IDM_RELOAD,
+    IDM_ROTATE_CCW, IDM_ROTATE_CW, IDM_SELECT_ALL, IDM_SET_DEFAULT, IDM_SHORTCUTS, IDM_SIDEBAR,
+    IDM_TWO_PAGE, IDM_ZOOM_IN, IDM_ZOOM_OUT, MENU_BAR_HEIGHT, TOP_MENUS,
 };
 use crate::theme::Theme;
 use crate::ui::{
@@ -63,23 +63,23 @@ use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, MEASUREITEMSTRUCT, SetScrollInfo, WM_MOUSELEAVE,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetScrollInfo,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, GetClientRect, GetScrollInfo,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowTextLengthW, GetWindowTextW, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, SendMessageW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
-    GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW, IDC_HAND, IDC_IBEAM, SB_VERT, SIF_ALL,
-    SCROLLINFO, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, SW_SHOWMAXIMIZED, WM_APP, WM_CHAR,
-    WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_DROPFILES, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL,
+    LoadCursorW, PostQuitMessage, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, GWLP_USERDATA, GWLP_WNDPROC,
+    HMENU, IDC_ARROW, IDC_HAND, IDC_IBEAM, SB_CTL, SIF_ALL, SCROLLINFO, SM_CXVSCROLL,
+    SWP_FRAMECHANGED, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, WM_CHAR, WM_COMMAND, WM_CONTEXTMENU,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL,
     WINDOWPLACEMENT, WINDOW_STYLE, WNDPROC, WS_CHILD, WS_VISIBLE,
 };
 
@@ -89,8 +89,11 @@ extern "system" {
     fn SetWindowTheme(hwnd: HWND, pszSubAppName: *const u16, pszSubIdList: *const u16) -> i32;
 }
 
-const WM_APP_SEARCH_STEP: u32 = WM_APP + 1;
 const TIMER_TOAST: usize = 1;
+const TIMER_SEARCH: usize = 2;
+const TIMER_SEARCH_DEBOUNCE: usize = 3;
+const TIMER_DRAG_SCROLL: usize = 4;
+const SIZE_MINIMIZED: usize = 1;
 
 const ID_PAGE_EDIT: usize = 201;
 const ID_FIND_EDIT: usize = 202;
@@ -170,6 +173,12 @@ impl SearchState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    page: usize,
+    frac: f32,
+}
+
 /// Modal actions returned from `App::handle_message` and executed after releasing `&mut App`
 /// to prevent re-entrant aliasing UB during nested Win32 modal loops.
 pub enum DeferredAction {
@@ -190,10 +199,12 @@ pub enum DeferredAction {
     About,
     Shortcuts,
     ShowError(String, String),
+    Exit,
 }
 
 pub struct App {
     hwnd: HWND,
+    vscroll: HWND,
     page_edit: HWND,
     find_edit: HWND,
     orig_page_edit_proc: WNDPROC,
@@ -227,6 +238,7 @@ pub struct App {
     zoom: f32,
     fit_mode: FitMode,
     two_page: bool,
+    original_colors: bool,
     rotate: i32,
     scroll_x: f32,
     scroll_y: f32,
@@ -247,6 +259,8 @@ pub struct App {
 
     selection: Option<TextSelection>,
     selecting: bool,
+    last_mouse_y: f32,
+    last_mouse_x: f32,
     drag_start: Option<(f32, f32)>,
     context_image: Option<(usize, f32, f32)>,
 
@@ -332,12 +346,14 @@ impl App {
         let fmt_btn = make_fmt(13.5, true, 1)?;
 
         let config_two_page = config.two_page;
+        let config_original_colors = config.original_colors;
         let theme = Theme::for_mode(config.dark_mode);
         let edit_bg_brush = unsafe { CreateSolidBrush(COLORREF(theme.input_bg_hex_bgr())) };
         let edit_font = Self::create_edit_font(dpi_scale);
 
         let mut app = Box::new(Self {
             hwnd,
+            vscroll: HWND::default(),
             page_edit: HWND::default(),
             find_edit: HWND::default(),
             orig_page_edit_proc: None,
@@ -366,6 +382,7 @@ impl App {
             zoom: 1.0,
             fit_mode: FitMode::Width,
             two_page: config_two_page,
+            original_colors: config_original_colors,
             rotate: 0,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -382,6 +399,8 @@ impl App {
             cursor_kind: CursorKind::Arrow,
             selection: None,
             selecting: false,
+            last_mouse_y: 0.0,
+            last_mouse_x: 0.0,
             drag_start: None,
             context_image: None,
             fullscreen: false,
@@ -616,6 +635,30 @@ impl App {
                 self.orig_find_edit_proc = std::mem::transmute(prev);
                 ORIG_FIND_EDIT_PROC.set(self.orig_find_edit_proc);
             }
+
+            // Child vertical scrollbar positioned strictly below the toolbar (and menu bar).
+            if let Ok(vs) = CreateWindowExW(
+                Default::default(),
+                w!("SCROLLBAR"),
+                w!(""),
+                WS_CHILD | WINDOW_STYLE(0x0001), // SBS_VERT
+                0,
+                0,
+                16,
+                100,
+                Some(self.hwnd),
+                None,
+                None,
+                None,
+            ) {
+                self.vscroll = vs;
+                let theme_name = if self.theme.is_dark {
+                    w!("DarkMode_Explorer")
+                } else {
+                    w!("Explorer")
+                };
+                let _ = SetWindowTheme(vs, theme_name.as_ptr(), std::ptr::null());
+            }
         }
     }
 
@@ -642,6 +685,10 @@ impl App {
                 w!("Explorer")
             };
             let _ = SetWindowTheme(self.hwnd, theme_name.as_ptr(), std::ptr::null());
+            if !self.vscroll.0.is_null() {
+                let _ = SetWindowTheme(self.vscroll, theme_name.as_ptr(), std::ptr::null());
+                let _ = InvalidateRect(Some(self.vscroll), None, true);
+            }
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
@@ -726,12 +773,53 @@ impl App {
         }
     }
 
+    fn scrollbar_w_px(&self) -> i32 {
+        let dpi = (self.dpi_scale * 96.0).round().max(96.0) as u32;
+        let w = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
+        if w > 0 {
+            w
+        } else {
+            (17.0 * self.dpi_scale).round() as i32
+        }
+    }
+
+    fn scrollbar_visible(&self) -> bool {
+        let vh = (self.win_h_dip - self.toolbar_top()).max(1.0);
+        self.doc.is_some() && self.doc_total_h > vh + 1.0
+    }
+
+    fn scrollbar_w_dip(&self) -> f32 {
+        if self.scrollbar_visible() {
+            self.scrollbar_w_px() as f32 / self.dpi_scale
+        } else {
+            0.0
+        }
+    }
+
     fn viewport(&self) -> (f32, f32, f32, f32) {
         let left = self.sidebar_w();
         let top = self.toolbar_top();
-        let w = (self.win_w_dip - left).max(1.0);
+        let sb = self.scrollbar_w_dip();
+        let w = (self.win_w_dip - left - sb).max(1.0);
         let h = (self.win_h_dip - top).max(1.0);
         (left, top, w, h)
+    }
+
+    fn position_scrollbar(&self) {
+        if self.vscroll.0.is_null() {
+            return;
+        }
+        let s = self.dpi_scale;
+        let top = self.toolbar_top();
+        let sb_w = self.scrollbar_w_px();
+        let x = (self.win_w_dip * s).round() as i32 - sb_w;
+        let y = (top * s).round() as i32;
+        let h = ((self.win_h_dip - top).max(1.0) * s).round() as i32;
+        let vis = self.scrollbar_visible();
+        unsafe {
+            let _ = SetWindowPos(self.vscroll, None, x, y, sb_w, h, SWP_NOZORDER);
+            let _ = ShowWindow(self.vscroll, if vis { SW_SHOW } else { SW_HIDE });
+        }
     }
 
     fn position_child_edits(&self) {
@@ -768,7 +856,7 @@ impl App {
             }
 
             if self.find_open && self.doc.is_some() {
-                let bar = find_bar_rect(self.win_w_dip, self.toolbar_top());
+                let bar = find_bar_rect(self.win_w_dip - self.scrollbar_w_dip(), self.toolbar_top());
                 let btns = find_bar_buttons(bar);
                 let fx = ((bar.left + 12.0) * s).round() as i32;
                 let fy = ((bar.top + 9.0) * s).round() as i32;
@@ -811,13 +899,44 @@ impl App {
         }
     }
 
+    fn capture_scroll_anchor(&self) -> Option<ScrollAnchor> {
+        if self.page_positions.is_empty() {
+            return None;
+        }
+        let idx = self
+            .page_positions
+            .partition_point(|p| p.y + p.h <= self.scroll_y)
+            .min(self.page_positions.len() - 1);
+        let p = self.page_positions[idx];
+        let frac = ((self.scroll_y - p.y) / p.h.max(1.0)).clamp(-0.5, 1.5);
+        Some(ScrollAnchor { page: idx, frac })
+    }
+
+    fn restore_scroll_anchor(&mut self, anchor: ScrollAnchor) {
+        if let Some(p) = self.page_positions.get(anchor.page) {
+            self.scroll_y = (p.y + anchor.frac * p.h).max(0.0);
+        }
+    }
+
     fn update_size(&mut self) {
+        self.update_size_inner(true);
+    }
+
+    fn update_size_inner(&mut self, allow_scrollbar_recheck: bool) {
         let mut rc = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd, &mut rc) };
-        let pw = (rc.right - rc.left).max(1) as u32;
-        let ph = (rc.bottom - rc.top).max(1) as u32;
+        let raw_w = rc.right - rc.left;
+        let raw_h = rc.bottom - rc.top;
+        // Ignore minimized (0x0) client area so reading position & zoom are never lost.
+        if raw_w <= 0 || raw_h <= 0 {
+            return;
+        }
+        let anchor = self.capture_scroll_anchor();
+        let pw = raw_w as u32;
+        let ph = raw_h as u32;
         self.win_w_dip = pw as f32 / self.dpi_scale;
         self.win_h_dip = ph as f32 / self.dpi_scale;
+        self.cache.update_budget_for_viewport(pw, ph);
 
         if let Some(rt) = &self.rt {
             let _ = unsafe { rt.Resize(&D2D_SIZE_U { width: pw, height: ph }) };
@@ -826,9 +945,21 @@ impl App {
             self.recompute_fit_zoom();
         }
         self.relayout_pages();
-        self.clamp_scroll();
+        if let Some(a) = anchor {
+            self.restore_scroll_anchor(a);
+        }
+        self.clamp_scroll_internal(true);
         self.update_scrollbar();
         self.position_child_edits();
+
+        // Showing/hiding the scrollbar can change client width; re-sync once if it changed.
+        if allow_scrollbar_recheck {
+            let mut rc2 = RECT::default();
+            let _ = unsafe { GetClientRect(self.hwnd, &mut rc2) };
+            if rc2.right - rc2.left != raw_w || rc2.bottom - rc2.top != raw_h {
+                self.update_size_inner(false);
+            }
+        }
     }
 
     fn toggle_two_page(&mut self) {
@@ -971,6 +1102,10 @@ impl App {
     }
 
     fn clamp_scroll(&mut self) {
+        self.clamp_scroll_internal(true);
+    }
+
+    fn clamp_scroll_internal(&mut self, update_page: bool) {
         let (_, _, vw, vh) = self.viewport();
         let max_y = (self.doc_total_h - vh).max(0.0);
         let max_x = ((self.doc_max_w + PAGE_PAD * 2.0) - vw).max(0.0);
@@ -980,7 +1115,9 @@ impl App {
         let total_bm_h = bm_count as f32 * BOOKMARK_ROW_H + 16.0;
         let max_s = (total_bm_h - (self.win_h_dip - self.toolbar_top() - 34.0)).max(0.0);
         self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, max_s);
-        self.update_current_page_from_scroll();
+        if update_page {
+            self.update_current_page_from_scroll();
+        }
     }
 
     fn update_current_page_from_scroll(&mut self) {
@@ -1003,8 +1140,11 @@ impl App {
     }
 
     fn update_scrollbar(&self) {
+        if self.vscroll.0.is_null() {
+            return;
+        }
         let (_, _, _, vh) = self.viewport();
-        let has_scroll = self.doc.is_some() && self.doc_total_h > vh + 1.0;
+        let has_scroll = self.scrollbar_visible();
         let (nmax, npage, npos) = if has_scroll {
             let scale = if self.doc_total_h > SCROLL_SCALE_MAX {
                 SCROLL_SCALE_MAX / self.doc_total_h
@@ -1029,8 +1169,9 @@ impl App {
             nTrackPos: 0,
         };
         unsafe {
-            SetScrollInfo(self.hwnd, SB_VERT, &si, true);
+            SetScrollInfo(self.vscroll, SB_CTL, &si, has_scroll);
         }
+        self.position_scrollbar();
     }
 
     fn scroll_scale(&self) -> f32 {
@@ -1192,7 +1333,11 @@ impl App {
         let pos = self.page_positions[idx];
         self.scroll_y = (pos.y - PAGE_PAD * 0.5).max(0.0);
         self.current_page = idx;
-        self.clamp_scroll();
+        // Preserve the explicitly requested page (e.g. right page in two-page view or low zoom).
+        self.clamp_scroll_internal(false);
+        if let Some(doc) = &self.doc {
+            self.config.update_last_page(&doc.path, idx);
+        }
         self.update_scrollbar();
         self.sync_page_edit();
         self.invalidate();
@@ -1289,16 +1434,33 @@ impl App {
         self.invalidate();
     }
 
+    fn toggle_original_colors(&mut self) {
+        self.original_colors = !self.original_colors;
+        self.config.set_original_colors(self.original_colors);
+        self.config.save_if_dirty();
+        self.cache.clear();
+        self.show_toast(if self.original_colors {
+            "Original page colors"
+        } else {
+            "Inverted dark pages"
+        });
+        self.invalidate();
+    }
+
     fn toggle_sidebar(&mut self) {
         if self.doc.is_none() {
             return;
         }
+        let anchor = self.capture_scroll_anchor();
         self.sidebar_open = !self.sidebar_open;
         if self.fit_mode != FitMode::None {
             self.recompute_fit_zoom();
         }
         self.relayout_pages();
-        self.clamp_scroll();
+        if let Some(a) = anchor {
+            self.restore_scroll_anchor(a);
+        }
+        self.clamp_scroll_internal(true);
         self.update_scrollbar();
         self.invalidate();
     }
@@ -1360,6 +1522,10 @@ impl App {
 
     fn close_find(&mut self) {
         self.find_open = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH_DEBOUNCE);
+        }
         self.search.clear();
         self.position_child_edits();
         unsafe {
@@ -1368,9 +1534,26 @@ impl App {
         self.invalidate();
     }
 
+    fn schedule_search_timer(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_SEARCH, 15, None);
+        }
+    }
+
+    fn schedule_search_debounce(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+            SetTimer(Some(self.hwnd), TIMER_SEARCH_DEBOUNCE, 150, None);
+        }
+    }
+
     fn trigger_search(&mut self) {
         let len = unsafe { GetWindowTextLengthW(self.find_edit) };
         if len <= 0 {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+                let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH_DEBOUNCE);
+            }
             self.search.clear();
             self.invalidate();
             return;
@@ -1388,23 +1571,26 @@ impl App {
             return;
         }
         self.search.start(&q);
-        let gen = self.search.generation;
-        unsafe {
-            let _ = PostMessageW(Some(self.hwnd), WM_APP_SEARCH_STEP, WPARAM(gen as usize), LPARAM(0));
-        }
+        self.schedule_search_timer();
         self.invalidate();
     }
 
     fn run_search_step(&mut self, gen: usize) {
         if !self.search.in_progress || (self.search.generation as usize) != gen {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+            }
             return;
         }
         let Some(doc) = self.doc.as_mut() else {
             self.search.in_progress = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+            }
             return;
         };
         let total = doc.page_count();
-        let batch_end = (self.search.next_page + 16).min(total);
+        let batch_end = (self.search.next_page + 4).min(total);
         let prev_len = self.search.matches.len();
 
         for p in self.search.next_page..batch_end {
@@ -1424,17 +1610,11 @@ impl App {
             self.scroll_to_match(idx);
         }
 
-        if self.search.next_page < total {
-            unsafe {
-                let _ = PostMessageW(
-                    Some(self.hwnd),
-                    WM_APP_SEARCH_STEP,
-                    WPARAM(gen),
-                    LPARAM(0),
-                );
-            }
-        } else {
+        if self.search.next_page >= total {
             self.search.in_progress = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+            }
             if self.search.matches.is_empty() {
                 self.show_toast("No matches found");
             }
@@ -1470,18 +1650,19 @@ impl App {
         let Some(pos) = self.page_positions.get(m.page).copied() else {
             return;
         };
-        let Some(&(pw, ph)) = doc.page_sizes.get(m.page) else {
-            self.jump_to_page(m.page);
-            return;
-        };
         let Some(r) = m.rects.first() else {
             self.jump_to_page(m.page);
             return;
         };
-        let (_, ny0, _, ny1) = r.to_norm(pw, ph, self.rotate);
+        let (nx0, ny0, nx1, ny1) = doc.rect_to_norm(m.page, *r, self.rotate);
+        let match_x = pos.x + (nx0 + nx1) * 0.5 * pos.w;
         let match_y = pos.y + (ny0 + ny1) * 0.5 * pos.h;
-        let (_, _, _, vh) = self.viewport();
+        let (_, _, vw, vh) = self.viewport();
         self.scroll_y = (match_y - vh * 0.42).max(0.0);
+        // Ensure horizontally zoomed matches are scrolled into view as well.
+        if match_x < self.scroll_x + 24.0 || match_x > self.scroll_x + vw - 24.0 {
+            self.scroll_x = (match_x - vw * 0.5).max(0.0);
+        }
         self.clamp_scroll();
         self.update_scrollbar();
     }
@@ -1685,17 +1866,30 @@ impl App {
 
     pub fn current_menu_state(&self) -> MenuState {
         let page_count = self.doc.as_ref().map_or(0, |d| d.page_count());
+        let can_prev = if self.two_page {
+            (self.current_page & !1) > 0
+        } else {
+            self.current_page > 0
+        };
+        let can_next = if page_count == 0 {
+            false
+        } else if self.two_page {
+            (self.current_page & !1) + 2 < page_count
+        } else {
+            self.current_page + 1 < page_count
+        };
         MenuState {
             has_doc: self.doc.is_some(),
             has_selection: self.selection.is_some(),
             has_matches: !self.search.matches.is_empty(),
-            can_prev: self.current_page > 0,
-            can_next: page_count > 0 && self.current_page + 1 < page_count,
+            can_prev,
+            can_next,
             fit_width: self.fit_mode == FitMode::Width,
             fit_page: self.fit_mode == FitMode::Page,
             two_page: self.two_page,
             sidebar_open: self.sidebar_open,
             dark_mode: self.theme.is_dark,
+            original_colors: self.original_colors,
             fullscreen: self.fullscreen,
             open_with_registered: assoc::is_registered(),
             has_image: self.context_image.is_some(),
@@ -1733,7 +1927,7 @@ impl App {
             return None;
         }
         if self.find_open && self.doc.is_some() {
-            let bar = find_bar_rect(self.win_w_dip, self.toolbar_top());
+            let bar = find_bar_rect(self.win_w_dip - self.scrollbar_w_dip(), self.toolbar_top());
             for b in find_bar_buttons(bar) {
                 if b.contains(x, y) {
                     return Some(b.id);
@@ -1780,11 +1974,11 @@ impl App {
         let (page, nx, ny) = self.point_to_page_norm(x, y)?;
         let rotate = self.rotate;
         let doc = self.doc.as_mut()?;
-        let &(pw, ph) = doc.page_sizes.get(page)?;
-        for link in doc.page_links(page) {
-            let (lx0, ly0, lx1, ly1) = link.rect.to_norm(pw, ph, rotate);
+        let links = doc.page_links(page).to_vec();
+        for link in links {
+            let (lx0, ly0, lx1, ly1) = doc.rect_to_norm(page, link.rect, rotate);
             if nx >= lx0 && nx <= lx1 && ny >= ly0 && ny <= ly1 {
-                return Some(link.target.clone());
+                return Some(link.target);
             }
         }
         None
@@ -1859,7 +2053,10 @@ impl App {
         let dpi = self.dpi_scale;
         let max_dim = unsafe { rt.GetMaximumBitmapSize() }.min(4096).max(512);
         let dark = self.theme.is_dark;
+        let invert_colors = !self.original_colors;
         let rotate = self.rotate;
+
+        self.cache.begin_frame();
 
         unsafe {
             rt.PushAxisAlignedClip(
@@ -1912,27 +2109,63 @@ impl App {
                 );
             }
 
-            // Compute exact native pixel size capped to max_dim (saves huge RAM at extreme zoom).
-            let mut pix_w = (p.w * dpi).round().max(1.0) as u32;
-            let mut pix_h = (p.h * dpi).round().max(1.0) as u32;
-            if pix_w > max_dim || pix_h > max_dim {
-                let s = (max_dim as f32 / pix_w.max(pix_h) as f32).min(1.0);
-                pix_w = ((pix_w as f32 * s).round() as u32).max(1);
-                pix_h = ((pix_h as f32 * s).round() as u32).max(1);
-            }
+            // Compute exact native pixel size. When a zoomed page exceeds max_dim (4096 px),
+            // render only the visible viewport tile at full crispness so zoomed text never blurs.
+            let full_w = (p.w * dpi).round().max(1.0) as u32;
+            let full_h = (p.h * dpi).round().max(1.0) as u32;
+            let (tile_x, tile_y, tile_w, tile_h, dst_rect) = if full_w > max_dim || full_h > max_dim {
+                let vl = (vleft - draw_x).max(0.0);
+                let vt = (vtop - draw_y).max(0.0);
+                let vr = (vleft + vw - draw_x).min(p.w);
+                let vb = (vtop + vh - draw_y).min(p.h);
+                if vr <= vl || vb <= vt {
+                    continue;
+                }
+                let tx = (vl * dpi).floor().max(0.0) as u32;
+                let ty = (vt * dpi).floor().max(0.0) as u32;
+                let tx2 = ((vr * dpi).ceil() as u32).min(full_w).max(tx.saturating_add(1));
+                let ty2 = ((vb * dpi).ceil() as u32).min(full_h).max(ty.saturating_add(1));
+                let tw = (tx2 - tx).min(max_dim).max(1);
+                let th = (ty2 - ty).min(max_dim).max(1);
+                let dr = D2D_RECT_F {
+                    left: draw_x + tx as f32 / dpi,
+                    top: draw_y + ty as f32 / dpi,
+                    right: draw_x + (tx + tw) as f32 / dpi,
+                    bottom: draw_y + (ty + th) as f32 / dpi,
+                };
+                (tx, ty, tw, th, dr)
+            } else {
+                (0, 0, full_w, full_h, rect)
+            };
 
             let key = PageCacheKey {
                 page_index: idx,
-                width: pix_w,
-                height: pix_h,
+                width: tile_w,
+                height: tile_h,
+                tile_x,
+                tile_y,
+                full_w,
+                full_h,
                 rotate,
                 dark_mode: dark,
+                invert_colors,
             };
 
             let bitmap = if let Some(bmp) = self.cache.get_exact(key) {
                 Some(bmp)
             } else if let Some(doc) = &self.doc {
-                let rendered = doc.render_page_bgrx(idx, pix_w, pix_h, rotate, dark);
+                let rendered = doc.render_page_region_bgrx(
+                    idx,
+                    full_w,
+                    full_h,
+                    tile_x,
+                    tile_y,
+                    tile_w,
+                    tile_h,
+                    rotate,
+                    dark,
+                    invert_colors,
+                );
                 if let Some(pixels) = rendered {
                     let props = D2D1_BITMAP_PROPERTIES {
                         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -1945,21 +2178,21 @@ impl App {
                     let created = unsafe {
                         rt.CreateBitmap(
                             D2D_SIZE_U {
-                                width: pix_w,
-                                height: pix_h,
+                                width: tile_w,
+                                height: tile_h,
                             },
                             Some(pixels.as_ptr() as *const _),
-                            pix_w * 4,
+                            tile_w * 4,
                             &props,
                         )
                         .ok()
                     };
-                    // `pixels` drops right here — only GPU bitmap remains in cache!
+                    // `pixels` drops right here — only Direct2D bitmap remains in cache!
                     if let Some(bmp) = created {
                         self.cache.insert(key, bmp.clone());
                         Some(bmp)
                     } else {
-                        self.cache.get_fallback(idx, rotate, dark)
+                        self.cache.get_fallback(idx, rotate, dark, invert_colors)
                     }
                 } else {
                     None
@@ -1968,18 +2201,27 @@ impl App {
                 None
             };
 
+            if tile_w != full_w || tile_h != full_h {
+                // Fill uncovered paper background if tile is smaller than the full zoomed page.
+                let paper = if dark && invert_colors { 0x1E1E22 } else { 0xFFFFFF };
+                unsafe {
+                    brush.SetColor(&d2d_color(crate::theme::Rgba::hex(paper)));
+                    rt.FillRectangle(&rect, brush);
+                }
+            }
+
             if let Some(bmp) = bitmap {
                 unsafe {
                     rt.DrawBitmap(
                         &bmp,
-                        Some(&rect),
+                        Some(&dst_rect),
                         1.0,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         None,
                     );
                 }
             } else {
-                let paper = if dark { 0x1E1E22 } else { 0xFFFFFF };
+                let paper = if dark && invert_colors { 0x1E1E22 } else { 0xFFFFFF };
                 unsafe {
                     brush.SetColor(&d2d_color(crate::theme::Rgba::hex(paper)));
                     rt.FillRectangle(&rect, brush);
@@ -1993,11 +2235,6 @@ impl App {
             }
 
             // Search match highlights
-            let page_size = self
-                .doc
-                .as_ref()
-                .and_then(|d| d.page_sizes.get(idx).copied())
-                .unwrap_or((612.0, 792.0));
             for (mi, m) in self.search.matches.iter().enumerate() {
                 if m.page != idx {
                     continue;
@@ -2009,7 +2246,11 @@ impl App {
                     self.theme.match_fill
                 };
                 for r in &m.rects {
-                    let (nx0, ny0, nx1, ny1) = r.to_norm(page_size.0, page_size.1, rotate);
+                    let (nx0, ny0, nx1, ny1) = self
+                        .doc
+                        .as_ref()
+                        .map(|d| d.rect_to_norm(idx, *r, rotate))
+                        .unwrap_or((0.0, 0.0, 0.0, 0.0));
                     let hr = D2D_RECT_F {
                         left: draw_x + nx0 * p.w - 1.0,
                         top: draw_y + ny0 * p.h - 1.0,
@@ -2039,7 +2280,11 @@ impl App {
                         brush.SetColor(&d2d_color(self.theme.select_fill));
                     }
                     for r in rects {
-                        let (nx0, ny0, nx1, ny1) = r.to_norm(page_size.0, page_size.1, rotate);
+                        let (nx0, ny0, nx1, ny1) = self
+                            .doc
+                            .as_ref()
+                            .map(|d| d.rect_to_norm(idx, r, rotate))
+                            .unwrap_or((0.0, 0.0, 0.0, 0.0));
                         let sr = D2D_RECT_F {
                             left: draw_x + nx0 * p.w,
                             top: draw_y + ny0 * p.h,
@@ -2492,7 +2737,7 @@ impl App {
     }
 
     fn draw_find_bar(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
-        let bar = find_bar_rect(self.win_w_dip, self.toolbar_top());
+        let bar = find_bar_rect(self.win_w_dip - self.scrollbar_w_dip(), self.toolbar_top());
         let btns = find_bar_buttons(bar);
         unsafe {
             brush.SetColor(&d2d_color(self.theme.page_shadow));
@@ -2647,8 +2892,23 @@ impl App {
                 (Some(LRESULT(0)), None)
             }
             WM_SIZE => {
+                // Ignore minimized windows so zoom & reading position stay intact.
+                if wparam.0 == SIZE_MINIMIZED {
+                    return (Some(LRESULT(0)), None);
+                }
                 self.update_size();
                 self.invalidate();
+                (Some(LRESULT(0)), None)
+            }
+            WM_QUERYENDSESSION => (Some(LRESULT(1)), None),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    if let Some(doc) = &self.doc {
+                        self.config.update_last_page(&doc.path, self.current_page);
+                    }
+                    self.save_window_state();
+                    self.config.save_if_dirty();
+                }
                 (Some(LRESULT(0)), None)
             }
             WM_DPICHANGED => {
@@ -2755,29 +3015,18 @@ impl App {
                 let id = wparam.0 & 0xFFFF;
                 let code = (wparam.0 >> 16) & 0xFFFF;
                 if id == ID_FIND_EDIT && code == 0x0300 {
-                    // EN_CHANGE: live incremental search while typing!
+                    // EN_CHANGE: debounced live incremental search while typing.
                     if self.find_open {
                         let len = unsafe { GetWindowTextLengthW(self.find_edit) };
                         if len == 0 {
+                            unsafe {
+                                let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+                                let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH_DEBOUNCE);
+                            }
                             self.search.clear();
                             self.invalidate();
                         } else {
-                            let mut buf = vec![0u16; len as usize + 1];
-                            let copied = unsafe { GetWindowTextW(self.find_edit, &mut buf) };
-                            let q = String::from_utf16_lossy(&buf[..copied as usize]);
-                            if q != self.search.query {
-                                self.search.start(&q);
-                                let gen = self.search.generation;
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(self.hwnd),
-                                        WM_APP_SEARCH_STEP,
-                                        WPARAM(gen as usize),
-                                        LPARAM(0),
-                                    );
-                                }
-                                self.invalidate();
-                            }
+                            self.schedule_search_debounce();
                         }
                     }
                     return (Some(LRESULT(0)), None);
@@ -2818,13 +3067,7 @@ impl App {
                             }
                         }
                         IDM_SET_DEFAULT => Some(DeferredAction::SetDefaultApp),
-                        IDM_EXIT => {
-                            // DestroyWindow ensures WM_DESTROY runs and persists window/page state.
-                            unsafe {
-                                let _ = DestroyWindow(self.hwnd);
-                            }
-                            None
-                        }
+                        IDM_EXIT => Some(DeferredAction::Exit),
                         IDM_RECENT_CLEAR => {
                             self.config.clear_recent();
                             self.config.save_if_dirty();
@@ -2900,6 +3143,10 @@ impl App {
                             self.toggle_theme();
                             None
                         }
+                        IDM_ORIGINAL_COLORS => {
+                            self.toggle_original_colors();
+                            None
+                        }
                         IDM_FULLSCREEN => {
                             self.toggle_fullscreen();
                             None
@@ -2928,17 +3175,80 @@ impl App {
                 }
                 (None, None)
             }
-            WM_APP_SEARCH_STEP => {
-                self.run_search_step(wparam.0);
-                (Some(LRESULT(0)), None)
-            }
             WM_TIMER => {
-                if wparam.0 == TIMER_TOAST {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_TOAST);
+                match wparam.0 {
+                    TIMER_TOAST => {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), TIMER_TOAST);
+                        }
+                        self.toast = None;
+                        self.invalidate();
                     }
-                    self.toast = None;
-                    self.invalidate();
+                    TIMER_SEARCH_DEBOUNCE => {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH_DEBOUNCE);
+                        }
+                        if self.find_open {
+                            let len = unsafe { GetWindowTextLengthW(self.find_edit) };
+                            if len <= 0 {
+                                self.search.clear();
+                                self.invalidate();
+                            } else {
+                                let mut buf = vec![0u16; len as usize + 1];
+                                let copied = unsafe { GetWindowTextW(self.find_edit, &mut buf) };
+                                let q = String::from_utf16_lossy(&buf[..copied as usize]);
+                                if q.trim().is_empty() {
+                                    self.search.clear();
+                                    self.invalidate();
+                                } else if q != self.search.query {
+                                    self.search.start(&q);
+                                    self.schedule_search_timer();
+                                    self.invalidate();
+                                }
+                            }
+                        }
+                    }
+                    TIMER_SEARCH => {
+                        let gen = self.search.generation as usize;
+                        self.run_search_step(gen);
+                    }
+                    TIMER_DRAG_SCROLL => {
+                        if !self.selecting {
+                            unsafe {
+                                let _ = KillTimer(Some(self.hwnd), TIMER_DRAG_SCROLL);
+                            }
+                        } else {
+                            let (_, vtop, _, vh) = self.viewport();
+                            let dy = if self.last_mouse_y < vtop + 12.0 {
+                                -28.0
+                            } else if self.last_mouse_y > vtop + vh - 12.0 {
+                                28.0
+                            } else {
+                                0.0
+                            };
+                            if dy != 0.0 {
+                                self.scroll_y += dy;
+                                self.clamp_scroll();
+                                self.update_scrollbar();
+                                if let Some((page, nx, ny)) =
+                                    self.point_to_page_norm(self.last_mouse_x, self.last_mouse_y)
+                                {
+                                    let rotate = self.rotate;
+                                    if let Some(doc) = self.doc.as_mut() {
+                                        if let Some(ci) = doc.char_index_at_norm(page, nx, ny, rotate, 8.0) {
+                                            if let Some(sel) = &mut self.selection {
+                                                if sel.page == page {
+                                                    sel.focus = ci;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                self.invalidate();
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 (Some(LRESULT(0)), None)
             }
@@ -3011,7 +3321,7 @@ impl App {
                     ..Default::default()
                 };
                 unsafe {
-                    let _ = GetScrollInfo(self.hwnd, SB_VERT, &mut si);
+                    let _ = GetScrollInfo(self.vscroll, SB_CTL, &mut si);
                 }
                 let scale = self.scroll_scale().max(0.0001);
                 match action {
@@ -3045,8 +3355,20 @@ impl App {
                 }
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                self.last_mouse_x = mx;
+                self.last_mouse_y = my;
 
                 if self.selecting {
+                    let (_, vtop, _, vh) = self.viewport();
+                    if my < vtop + 12.0 || my > vtop + vh - 12.0 {
+                        unsafe {
+                            SetTimer(Some(self.hwnd), TIMER_DRAG_SCROLL, 30, None);
+                        }
+                    } else {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), TIMER_DRAG_SCROLL);
+                        }
+                    }
                     if let Some((page, nx, ny)) = self.point_to_page_norm(mx, my) {
                         let rotate = self.rotate;
                         if let Some(doc) = self.doc.as_mut() {
@@ -3189,6 +3511,7 @@ impl App {
                 if self.selecting {
                     self.selecting = false;
                     unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_DRAG_SCROLL);
                         let _ = ReleaseCapture();
                     }
                 }
@@ -3209,6 +3532,27 @@ impl App {
             WM_LBUTTONDBLCLK => {
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                // Treat rapid clicks on menus, toolbar/find buttons, and bookmarks as normal clicks.
+                if !self.fullscreen {
+                    if let Some(mi) = hit_test_menu_bar(mx, my) {
+                        return (Some(LRESULT(0)), Some(DeferredAction::OpenMenu(mi)));
+                    }
+                }
+                if let Some(btn) = self.hit_test_button(mx, my) {
+                    let d = self.handle_action(btn);
+                    return (Some(LRESULT(0)), d);
+                }
+                if let Some(bi) = self.hit_test_bookmark(mx, my) {
+                    if let Some(page) = self
+                        .doc
+                        .as_ref()
+                        .and_then(|d| d.bookmarks.get(bi))
+                        .and_then(|b| b.page_index)
+                    {
+                        self.jump_to_page(page);
+                    }
+                    return (Some(LRESULT(0)), None);
+                }
                 if let Some((page, nx, ny)) = self.point_to_page_norm(mx, my) {
                     let rotate = self.rotate;
                     if let Some(doc) = self.doc.as_mut() {
@@ -3271,6 +3615,32 @@ impl App {
                     }
                     0x52 if ctrl => self.reload_action(),                    // Ctrl+R
                     0x74 => self.reload_action(),                            // F5
+                    0x79 if shift => {
+                        // Shift+F10 opens context menu at viewport center.
+                        let (vl, vt, vw, vh) = self.viewport();
+                        let mut pt = windows::Win32::Foundation::POINT {
+                            x: ((vl + vw * 0.5) * self.dpi_scale).round() as i32,
+                            y: ((vt + vh * 0.35) * self.dpi_scale).round() as i32,
+                        };
+                        unsafe {
+                            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+                        }
+                        self.context_image = None;
+                        Some(DeferredAction::ContextMenu(pt.x, pt.y))
+                    }
+                    0x5D => {
+                        // VK_APPS (Menu key)
+                        let (vl, vt, vw, vh) = self.viewport();
+                        let mut pt = windows::Win32::Foundation::POINT {
+                            x: ((vl + vw * 0.5) * self.dpi_scale).round() as i32,
+                            y: ((vt + vh * 0.35) * self.dpi_scale).round() as i32,
+                        };
+                        unsafe {
+                            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+                        }
+                        self.context_image = None;
+                        Some(DeferredAction::ContextMenu(pt.x, pt.y))
+                    }
                     0x7A => {
                         self.toggle_fullscreen();
                         None
@@ -3372,6 +3742,16 @@ impl App {
                     _ => return (None, None),
                 };
                 (Some(LRESULT(0)), deferred)
+            }
+            0x0215 => {
+                // WM_CAPTURECHANGED: stop drag-select auto-scroll cleanly if focus/capture is lost.
+                if self.selecting {
+                    self.selecting = false;
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_DRAG_SCROLL);
+                    }
+                }
+                (Some(LRESULT(0)), None)
             }
             WM_DESTROY => {
                 if let Some(doc) = &self.doc {
@@ -3496,7 +3876,17 @@ unsafe extern "system" fn find_edit_proc(
             } else if wparam.0 == 0x0D {
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                 if let Ok(mut app) = cell.try_borrow_mut() {
-                    if app.search.matches.is_empty() && !app.search.in_progress {
+                    // Always check whether the query text changed before stepping matches
+                    // (handles hitting Enter inside the 150ms live-search debounce window).
+                    let len = GetWindowTextLengthW(hwnd);
+                    let cur = if len > 0 {
+                        let mut buf = vec![0u16; len as usize + 1];
+                        let n = GetWindowTextW(hwnd, &mut buf);
+                        String::from_utf16_lossy(&buf[..n as usize])
+                    } else {
+                        String::new()
+                    };
+                    if cur != app.search.query || (app.search.matches.is_empty() && !app.search.in_progress) {
                         app.trigger_search();
                     } else {
                         app.step_search_match(if shift { -1 } else { 1 });

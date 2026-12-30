@@ -147,20 +147,55 @@ impl Theme {
     }
 }
 
-/// Applies soft eye-friendly dark-mode color inversion to a BGRx buffer in-place.
-/// Maps pure white (255) -> #1E1E22 and pure black (0) -> #E2E2E6, preserving hue
-/// slightly better than naive 255 - x by inverting luminance with warm soft contrast.
+/// Applies soft eye-friendly dark-mode lightness inversion to a BGRx buffer in-place.
+/// Maps pure white (255) -> #1E1E22 and pure black (0) -> #E2E2E6 while preserving hues
+/// (so red stays red, blue links stay blue, and photos/charts don't turn into negatives).
 #[inline]
 pub fn invert_bgrx_soft(buf: &mut [u8]) {
-    // Soft paper range: dark bg ~(30, 30, 34), light fg ~(228, 228, 232)
-    // Using integer math for fast SIMD auto-vectorization.
+    // Fast integer luminance shift: avoids floats, branches, and per-channel hue inversion.
     for px in buf.chunks_exact_mut(4) {
-        let b = px[0] as u32;
-        let g = px[1] as u32;
-        let r = px[2] as u32;
-        px[0] = (232 - ((b * 198) >> 8)) as u8;
-        px[1] = (228 - ((g * 198) >> 8)) as u8;
-        px[2] = (228 - ((r * 198) >> 8)) as u8;
+        let b = px[0] as i32;
+        let g = px[1] as i32;
+        let r = px[2] as i32;
+        // Rec.601 luminance in 0..=255
+        let lum = (r * 77 + g * 150 + b * 29) >> 8;
+        // Invert luminance into soft paper range [30, 228]
+        let target = 228 - ((lum * 198) >> 8);
+        let delta = target - lum;
+        // Keep a tiny cool tint on very dark paper pixels (#1E1E22) only when near-neutral.
+        let spread = r.max(g).max(b) - r.min(g).min(b);
+        let cool = if spread < 12 && target < 64 { 4 } else { 0 };
+        px[0] = (b + delta + cool).clamp(0, 255) as u8;
+        px[1] = (g + delta).clamp(0, 255) as u8;
+        px[2] = (r + delta).clamp(0, 255) as u8;
         px[3] = 255;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_invert_maps_white_black_and_preserves_hue() {
+        // White -> dark soft paper
+        let mut white = [255, 255, 255, 255];
+        invert_bgrx_soft(&mut white);
+        assert!(white[2] <= 34 && white[1] <= 34 && white[0] <= 38);
+
+        // Black -> light soft ink
+        let mut black = [0, 0, 0, 255];
+        invert_bgrx_soft(&mut black);
+        assert!(black[2] >= 220 && black[1] >= 220 && black[0] >= 220);
+
+        // Pure red stays dominantly red (not cyan!)
+        let mut red = [0, 0, 255, 255];
+        invert_bgrx_soft(&mut red);
+        assert!(red[2] > red[1] && red[2] > red[0]);
+
+        // Pure blue stays dominantly blue (not yellow!)
+        let mut blue = [255, 0, 0, 255];
+        invert_bgrx_soft(&mut blue);
+        assert!(blue[0] > blue[1] && blue[0] > blue[2]);
     }
 }
