@@ -297,7 +297,7 @@ fn run_info_dialog(owner: HWND, title: &str, kind: InfoKind, btn_label: &'static
 
     let dpi = (unsafe { GetDpiForWindow(owner) }.max(96) as f32) / 96.0;
     let (dw, dh) = match &kind {
-        InfoKind::About => (420.0, 232.0),
+        InfoKind::About => (460.0, 368.0),
         InfoKind::Shortcuts => (440.0, 508.0),
         InfoKind::Properties(_) => (480.0, 316.0),
         InfoKind::Message { .. } => (410.0, 178.0),
@@ -311,7 +311,7 @@ fn run_info_dialog(owner: HWND, title: &str, kind: InfoKind, btn_label: &'static
     let font_bold = make_font(dpi, 13.0, true);
     let font_title = make_font(dpi, 18.0, true);
     let icon = if matches!(kind, InfoKind::About) {
-        load_app_icon(hinst, (48.0 * dpi).round() as i32)
+        load_app_icon(hinst, (52.0 * dpi).round() as i32)
     } else {
         None
     };
@@ -443,12 +443,13 @@ unsafe extern "system" fn info_wnd_proc(
 
                 match &s.kind {
                     InfoKind::About => {
-                        let ico_sz = (48.0 * dpi).round() as i32;
+                        let ico_sz = (52.0 * dpi).round() as i32;
+                        let top_y = (22.0 * dpi).round() as i32;
                         if let Some(ico) = s.icon {
                             let _ = DrawIconEx(
                                 hdc,
                                 pad,
-                                (22.0 * dpi).round() as i32,
+                                top_y,
                                 ico,
                                 ico_sz,
                                 ico_sz,
@@ -463,35 +464,110 @@ unsafe extern "system" fn info_wnd_proc(
                         let mut title_txt: Vec<u16> = "RustyPDF".encode_utf16().collect();
                         let mut tr = RECT {
                             left: tx,
-                            top: (22.0 * dpi).round() as i32,
+                            top: top_y + (1.0 * dpi).round() as i32,
                             right: crc.right - pad,
-                            bottom: (50.0 * dpi).round() as i32,
+                            bottom: top_y + (30.0 * dpi).round() as i32,
                         };
-                        let _ = DrawTextW(hdc, &mut title_txt, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                        let _ = DrawTextW(hdc, &mut title_txt, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
-                        SelectObject(hdc, HGDIOBJ(s.font.0));
-                        SetTextColor(hdc, rgb_to_colorref(s.colors.muted));
-                        let mut ver: Vec<u16> = concat!("Version ", env!("CARGO_PKG_VERSION")).encode_utf16().collect();
+                        SelectObject(hdc, HGDIOBJ(s.font_bold.0));
+                        SetTextColor(hdc, rgb_to_colorref(s.colors.accent));
+                        let mut ver: Vec<u16> =
+                            concat!("Version ", env!("CARGO_PKG_VERSION"), "  ·  Windows 11 (x64)")
+                                .encode_utf16()
+                                .collect();
                         let mut vr = RECT {
                             left: tx,
-                            top: (50.0 * dpi).round() as i32,
+                            top: top_y + (30.0 * dpi).round() as i32,
                             right: crc.right - pad,
-                            bottom: (70.0 * dpi).round() as i32,
+                            bottom: top_y + (50.0 * dpi).round() as i32,
                         };
-                        let _ = DrawTextW(hdc, &mut ver, &mut vr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                        let _ = DrawTextW(hdc, &mut ver, &mut vr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
-                        SetTextColor(hdc, rgb_to_colorref(s.colors.text));
+                        // Tagline
+                        SelectObject(hdc, HGDIOBJ(s.font.0));
+                        SetTextColor(hdc, rgb_to_colorref(s.colors.muted));
                         let mut body: Vec<u16> =
-                            "Fast, lightweight PDF reader for Windows 11.\nBuilt with Rust, native Win32, Direct2D/DirectWrite, and PDFium."
+                            "A fast, lightweight, minimalist PDF reader built for crisp rendering, low memory usage, and zero idle CPU."
                                 .encode_utf16()
                                 .collect();
                         let mut br = RECT {
                             left: pad,
-                            top: (88.0 * dpi).round() as i32,
+                            top: top_y + ico_sz + (14.0 * dpi).round() as i32,
                             right: crc.right - pad,
-                            bottom: (146.0 * dpi).round() as i32,
+                            bottom: top_y + ico_sz + (54.0 * dpi).round() as i32,
                         };
-                        let _ = DrawTextW(hdc, &mut body, &mut br, DT_LEFT | DT_WORDBREAK);
+                        let _ = DrawTextW(hdc, &mut body, &mut br, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+
+                        // Subtle divider line
+                        let sep_y = top_y + ico_sz + (60.0 * dpi).round() as i32;
+                        let sep_brush = CreateSolidBrush(rgb_to_colorref(s.colors.border));
+                        let sep_rc = RECT {
+                            left: pad,
+                            top: sep_y,
+                            right: crc.right - pad,
+                            bottom: sep_y + 1,
+                        };
+                        FillRect(hdc, &sep_rc, sep_brush);
+                        let _ = DeleteObject(HGDIOBJ(sep_brush.0));
+
+                        // Structured metadata rows
+                        const INFO_ROWS: &[(&str, &str)] = &[
+                            ("Author", "Prince Saini"),
+                            ("License", "MIT License"),
+                            ("Built with", "Rust, Win32, Direct2D & DirectWrite"),
+                            ("PDF Engine", "PDFium (BSD-3-Clause / Apache-2.0)"),
+                            ("Source", "github.com/princesaini/RustyPDF"),
+                        ];
+                        let key_w = (96.0 * dpi).round() as i32;
+                        let row_h = (24.0 * dpi).round() as i32;
+                        let rows_top = sep_y + (12.0 * dpi).round() as i32;
+                        for (i, (k, v)) in INFO_ROWS.iter().enumerate() {
+                            let ry = rows_top + i as i32 * row_h;
+                            SelectObject(hdc, HGDIOBJ(s.font_bold.0));
+                            SetTextColor(hdc, rgb_to_colorref(s.colors.muted));
+                            let mut kt: Vec<u16> = k.encode_utf16().collect();
+                            let mut kr = RECT {
+                                left: pad,
+                                top: ry,
+                                right: pad + key_w,
+                                bottom: ry + row_h,
+                            };
+                            let _ = DrawTextW(hdc, &mut kt, &mut kr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+                            SelectObject(hdc, HGDIOBJ(s.font.0));
+                            SetTextColor(hdc, rgb_to_colorref(s.colors.text));
+                            let mut vt: Vec<u16> = v.encode_utf16().collect();
+                            let mut vr = RECT {
+                                left: pad + key_w,
+                                top: ry,
+                                right: crc.right - pad,
+                                bottom: ry + row_h,
+                            };
+                            let _ = DrawTextW(
+                                hdc,
+                                &mut vt,
+                                &mut vr,
+                                DT_LEFT
+                                    | DT_SINGLELINE
+                                    | DT_VCENTER
+                                    | DT_NOPREFIX
+                                    | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+                            );
+                        }
+
+                        // Subtle footer copyright aligned with OK button
+                        SelectObject(hdc, HGDIOBJ(s.font.0));
+                        SetTextColor(hdc, rgb_to_colorref(s.colors.muted));
+                        let mut copy: Vec<u16> = "© 2026 Prince Saini".encode_utf16().collect();
+                        let mut cr = RECT {
+                            left: pad,
+                            top: crc.bottom - (46.0 * dpi).round() as i32,
+                            right: crc.right - (124.0 * dpi).round() as i32,
+                            bottom: crc.bottom - (20.0 * dpi).round() as i32,
+                        };
+                        let _ = DrawTextW(hdc, &mut copy, &mut cr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
                         let _ = SelectObject(hdc, old);
                     }
                     InfoKind::Shortcuts => {
