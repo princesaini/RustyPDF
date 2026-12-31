@@ -3221,10 +3221,11 @@ impl App {
         let max_w = (vw - 24.0).clamp(120.0, 520.0);
         let tw = (label.chars().count() as f32 * 6.8 + 20.0).clamp(80.0, max_w);
         let th = 26.0;
+        let lx = vleft + (vw - tw) * 0.5;
         let rect = D2D_RECT_F {
-            left: vleft + 12.0,
+            left: lx,
             top: self.win_h_dip - th - 12.0,
-            right: vleft + 12.0 + tw,
+            right: lx + tw,
             bottom: self.win_h_dip - 12.0,
         };
         unsafe {
@@ -3252,7 +3253,7 @@ impl App {
             brush.SetColor(&d2d_color(self.theme.text_muted));
             rt.DrawText(
                 &w[..w.len() - 1],
-                &self.fmt_ui,
+                &self.fmt_ui_center,
                 &D2D_RECT_F {
                     left: rect.left + 10.0,
                     top: rect.top,
