@@ -984,11 +984,22 @@ impl App {
         }
     }
 
-    fn update_size(&mut self) {
-        self.update_size_inner(true);
+    fn fit_and_relayout(&mut self) {
+        let prev_vis = self.scrollbar_visible();
+        if self.fit_mode != FitMode::None {
+            self.recompute_fit_zoom();
+        }
+        self.relayout_pages();
+        // Re-run once if scrollbar visibility flipped so Fit Width / Fit Page uses the exact viewport width.
+        if self.scrollbar_visible() != prev_vis {
+            if self.fit_mode != FitMode::None {
+                self.recompute_fit_zoom();
+            }
+            self.relayout_pages();
+        }
     }
 
-    fn update_size_inner(&mut self, allow_scrollbar_recheck: bool) {
+    fn update_size(&mut self) {
         let mut rc = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd, &mut rc) };
         let raw_w = rc.right - rc.left;
@@ -1007,25 +1018,13 @@ impl App {
         if let Some(rt) = &self.rt {
             let _ = unsafe { rt.Resize(&D2D_SIZE_U { width: pw, height: ph }) };
         }
-        if self.fit_mode != FitMode::None {
-            self.recompute_fit_zoom();
-        }
-        self.relayout_pages();
+        self.fit_and_relayout();
         if let Some(a) = anchor {
             self.restore_scroll_anchor(a);
         }
         self.clamp_scroll_internal(true);
         self.update_scrollbar();
         self.position_child_edits();
-
-        // Showing/hiding the scrollbar can change client width; re-sync once if it changed.
-        if allow_scrollbar_recheck {
-            let mut rc2 = RECT::default();
-            let _ = unsafe { GetClientRect(self.hwnd, &mut rc2) };
-            if rc2.right - rc2.left != raw_w || rc2.bottom - rc2.top != raw_h {
-                self.update_size_inner(false);
-            }
-        }
     }
 
     fn toggle_two_page(&mut self) {
@@ -1035,10 +1034,7 @@ impl App {
         if self.doc.is_some() {
             let keep_page = self.current_page;
             self.cache.clear(); // Drop old-zoom bitmaps immediately to keep RAM low.
-            if self.fit_mode != FitMode::None {
-                self.recompute_fit_zoom();
-            }
-            self.relayout_pages();
+            self.fit_and_relayout();
             self.jump_to_page(keep_page);
             self.show_toast(if self.two_page {
                 "Two-page view"
@@ -1319,10 +1315,7 @@ impl App {
 
         let doc_path = doc.path.clone();
         self.doc = Some(doc);
-        if self.fit_mode != FitMode::None {
-            self.recompute_fit_zoom();
-        }
-        self.relayout_pages();
+        self.fit_and_relayout();
 
         if let Some(page) = target_page {
             self.jump_to_page(page);
@@ -1541,8 +1534,7 @@ impl App {
         }
         let keep_page = self.current_page;
         self.fit_mode = mode;
-        self.recompute_fit_zoom();
-        self.relayout_pages();
+        self.fit_and_relayout();
         self.jump_to_page(keep_page);
     }
 
@@ -1555,10 +1547,7 @@ impl App {
         self.selection = None;
         self.cache.clear(); // Drop stale-rotation bitmaps immediately to keep RAM low.
         self.thumb_cache.clear();
-        if self.fit_mode != FitMode::None {
-            self.recompute_fit_zoom();
-        }
-        self.relayout_pages();
+        self.fit_and_relayout();
         self.jump_to_page(keep_page);
         self.show_toast(format!("Rotated {}°", self.rotate * 90));
     }
@@ -1610,10 +1599,7 @@ impl App {
         }
         let anchor = self.capture_scroll_anchor();
         self.sidebar_open = !self.sidebar_open;
-        if self.fit_mode != FitMode::None {
-            self.recompute_fit_zoom();
-        }
-        self.relayout_pages();
+        self.fit_and_relayout();
         if let Some(a) = anchor {
             self.restore_scroll_anchor(a);
         }
@@ -3652,6 +3638,14 @@ impl App {
                     }
                     let mx = pt.x as f32 / self.dpi_scale;
                     let my = pt.y as f32 / self.dpi_scale;
+                    // Let DefWindowProcW show Windows' native system menu for title bar / frame / chrome right-clicks.
+                    if mx < 0.0
+                        || mx > self.win_w_dip
+                        || my < self.toolbar_top()
+                        || my > self.win_h_dip
+                    {
+                        return (None, None);
+                    }
                     self.context_image = self.point_to_page_norm(mx, my).and_then(|(p, nx, ny)| {
                         let rotate = self.rotate;
                         let hit = self

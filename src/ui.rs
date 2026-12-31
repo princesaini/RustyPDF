@@ -684,3 +684,30 @@ pub fn draw_icon(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_layout_wide_vs_compact_and_disabled() {
+        let wide_no_doc = build_toolbar_layout(960.0, 26.0, false, false, false, false, false, false, false);
+        assert!(wide_no_doc.buttons.iter().any(|b| b.id == ToolBtn::FitWidth));
+        assert!(wide_no_doc.buttons.iter().any(|b| b.id == ToolBtn::TwoPage));
+        assert!(wide_no_doc.buttons.iter().any(|b| b.id == ToolBtn::Rotate));
+        // Open and Theme stay enabled without a document; Print/Find/FitWidth are disabled.
+        assert!(!wide_no_doc.buttons.iter().find(|b| b.id == ToolBtn::Open).unwrap().disabled);
+        assert!(!wide_no_doc.buttons.iter().find(|b| b.id == ToolBtn::Theme).unwrap().disabled);
+        assert!(wide_no_doc.buttons.iter().find(|b| b.id == ToolBtn::Print).unwrap().disabled);
+        assert!(wide_no_doc.buttons.iter().find(|b| b.id == ToolBtn::Find).unwrap().disabled);
+        assert!(wide_no_doc.buttons.iter().find(|b| b.id == ToolBtn::FitWidth).unwrap().disabled);
+
+        let compact = build_toolbar_layout(480.0, 26.0, true, true, true, false, true, true, true);
+        assert!(!compact.buttons.iter().any(|b| b.id == ToolBtn::FitWidth));
+        assert!(!compact.buttons.iter().any(|b| b.id == ToolBtn::TwoPage));
+        assert!(!compact.buttons.iter().any(|b| b.id == ToolBtn::Rotate));
+        assert!(compact.buttons.iter().find(|b| b.id == ToolBtn::Sidebar).unwrap().active);
+        assert!(compact.buttons.iter().find(|b| b.id == ToolBtn::Find).unwrap().active);
+        assert!(!compact.buttons.iter().find(|b| b.id == ToolBtn::Print).unwrap().disabled);
+    }
+}

@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -133,21 +133,39 @@ fn make_font(dpi_scale: f32, pt: f32, bold: bool) -> HFONT {
     }
 }
 
+#[inline]
+fn adjust_brightness(rgb: u32, delta: i32) -> u32 {
+    let r = (((rgb >> 16) & 0xFF) as i32 + delta).clamp(0, 255) as u32;
+    let g = (((rgb >> 8) & 0xFF) as i32 + delta).clamp(0, 255) as u32;
+    let b = ((rgb & 0xFF) as i32 + delta).clamp(0, 255) as u32;
+    (r << 16) | (g << 8) | b
+}
+
 unsafe fn draw_themed_button(dis: &DRAWITEMSTRUCT, label: &str, primary: bool, colors: &DlgColors, font: HFONT) {
     let hdc = dis.hDC;
     let rc = dis.rcItem;
+    let state = dis.itemState.0;
+    let pressed = (state & ODS_SELECTED.0) != 0;
+    let focused = (state & ODS_FOCUS.0) != 0 && (state & ODS_NOFOCUSRECT.0) == 0;
 
     // Clear corners with dialog background
     let outer = CreateSolidBrush(rgb_to_colorref(colors.bg));
     FillRect(hdc, &rc, outer);
     let _ = DeleteObject(HGDIOBJ(outer.0));
 
-    let fill_hex = if primary {
+    let base_fill = if primary {
         colors.accent
     } else {
         colors.btn_bg
     };
-    let border_hex = if primary {
+    let fill_hex = if pressed {
+        adjust_brightness(base_fill, -18)
+    } else {
+        base_fill
+    };
+    let border_hex = if focused {
+        colors.accent
+    } else if primary {
         colors.accent
     } else {
         colors.border
@@ -158,7 +176,7 @@ unsafe fn draw_themed_button(dis: &DRAWITEMSTRUCT, label: &str, primary: bool, c
         colors.btn_text
     };
 
-    let pen = CreatePen(PS_SOLID, 1, rgb_to_colorref(border_hex));
+    let pen = CreatePen(PS_SOLID, if focused { 2 } else { 1 }, rgb_to_colorref(border_hex));
     let brush = CreateSolidBrush(rgb_to_colorref(fill_hex));
     let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
     let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
@@ -167,6 +185,23 @@ unsafe fn draw_themed_button(dis: &DRAWITEMSTRUCT, label: &str, primary: bool, c
     let _ = SelectObject(hdc, old_brush);
     let _ = DeleteObject(HGDIOBJ(pen.0));
     let _ = DeleteObject(HGDIOBJ(brush.0));
+
+    // Inner contrasting focus ring on focused buttons (especially primary accent buttons).
+    if focused {
+        let ring_color = if primary {
+            colors.accent_text
+        } else {
+            colors.accent
+        };
+        let rpen = CreatePen(PS_SOLID, 1, rgb_to_colorref(ring_color));
+        let null_brush = GetStockObject(windows::Win32::Graphics::Gdi::NULL_BRUSH);
+        let op = SelectObject(hdc, HGDIOBJ(rpen.0));
+        let ob = SelectObject(hdc, null_brush);
+        let _ = RoundRect(hdc, rc.left + 3, rc.top + 3, rc.right - 3, rc.bottom - 3, 5, 5);
+        let _ = SelectObject(hdc, op);
+        let _ = SelectObject(hdc, ob);
+        let _ = DeleteObject(HGDIOBJ(rpen.0));
+    }
 
     let old_font = SelectObject(hdc, HGDIOBJ(font.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
@@ -1163,5 +1198,19 @@ unsafe extern "system" fn pwd_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_file_size_boundaries() {
+        assert_eq!(format_file_size(0), "0 B");
+        assert_eq!(format_file_size(1023), "1023 B");
+        assert_eq!(format_file_size(1024), "1.0 KB (1024 bytes)");
+        assert_eq!(format_file_size(1536), "1.5 KB (1536 bytes)");
+        assert_eq!(format_file_size(1024 * 1024), "1.00 MB (1048576 bytes)");
     }
 }
