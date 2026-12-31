@@ -52,6 +52,9 @@ pub const FPDF_ANNOT: c_int = 0x01;
 pub const FPDF_LCD_TEXT: c_int = 0x02;
 pub const FPDF_PRINTING: c_int = 0x800;
 
+pub const FPDF_MATCHCASE: c_ulong = 0x0000_0001;
+pub const FPDF_MATCHWHOLEWORD: c_ulong = 0x0000_0002;
+
 pub const FPDF_BITMAP_GRAY: c_int = 1;
 pub const FPDF_BITMAP_BGR: c_int = 2;
 pub const FPDF_BITMAP_BGRX: c_int = 3;
@@ -186,6 +189,8 @@ pub struct PdfiumApi {
     pub link_get_action: unsafe extern "C" fn(FPDF_LINK) -> FPDF_ACTION,
     pub get_meta_text:
         unsafe extern "C" fn(FPDF_DOCUMENT, *const c_char, *mut c_void, c_ulong) -> c_ulong,
+    pub get_page_label:
+        unsafe extern "C" fn(FPDF_DOCUMENT, c_int, *mut c_void, c_ulong) -> c_ulong,
     pub page_count_objects: unsafe extern "C" fn(FPDF_PAGE) -> c_int,
     pub page_get_object: unsafe extern "C" fn(FPDF_PAGE, c_int) -> FPDF_PAGEOBJECT,
     pub form_obj_count_objects: unsafe extern "C" fn(FPDF_PAGEOBJECT) -> c_int,
@@ -332,6 +337,7 @@ impl PdfiumApi {
                 link_get_dest: Self::sym(module, "FPDFLink_GetDest")?,
                 link_get_action: Self::sym(module, "FPDFLink_GetAction")?,
                 get_meta_text: Self::sym(module, "FPDF_GetMetaText")?,
+                get_page_label: Self::sym(module, "FPDF_GetPageLabel")?,
                 page_count_objects: Self::sym(module, "FPDFPage_CountObjects")?,
                 page_get_object: Self::sym(module, "FPDFPage_GetObject")?,
                 form_obj_count_objects: Self::sym(module, "FPDFFormObj_CountObjects")?,

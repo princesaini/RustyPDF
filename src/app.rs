@@ -1,17 +1,19 @@
 use crate::assoc;
-use crate::cache::{PageBitmapCache, PageCacheKey, CACHE_BUDGET_BYTES};
+use crate::cache::{PageBitmapCache, PageCacheKey, CACHE_BUDGET_BYTES, THUMB_CACHE_BUDGET_BYTES};
 use crate::config::AppConfig;
 use crate::dialog::to_wide;
 use crate::document::{Document, LinkTarget, SearchMatch};
 use crate::menu::{
     draw_menu_bar, draw_menu_item, hit_test_menu_bar, measure_menu_item, MenuState, IDM_ABOUT,
-    IDM_ACTUAL_SIZE, IDM_CLOSE, IDM_COPY, IDM_COPY_IMAGE, IDM_DARK_MODE, IDM_EXIT, IDM_FIND,
-    IDM_FIND_NEXT, IDM_FIND_PREV, IDM_FIRST_PAGE, IDM_FIT_PAGE, IDM_FIT_WIDTH, IDM_FULLSCREEN,
-    IDM_LAST_PAGE, IDM_NEXT_PAGE, IDM_OPEN, IDM_OPEN_WITH, IDM_ORIGINAL_COLORS, IDM_PREV_PAGE,
-    IDM_PRINT, IDM_PROPERTIES, IDM_RECENT_BASE, IDM_RECENT_CLEAR, IDM_RECENT_END, IDM_RELOAD,
-    IDM_ROTATE_CCW, IDM_ROTATE_CW, IDM_SELECT_ALL, IDM_SET_DEFAULT, IDM_SHORTCUTS, IDM_SIDEBAR,
-    IDM_TWO_PAGE, IDM_ZOOM_IN, IDM_ZOOM_OUT, MENU_BAR_HEIGHT, TOP_MENUS,
+    IDM_ACTUAL_SIZE, IDM_CLOSE, IDM_COPY, IDM_COPY_IMAGE, IDM_COPY_LINK, IDM_DARK_MODE, IDM_EXIT,
+    IDM_FIND, IDM_FIND_NEXT, IDM_FIND_PREV, IDM_FIRST_PAGE, IDM_FIT_PAGE, IDM_FIT_WIDTH,
+    IDM_FULLSCREEN, IDM_LAST_PAGE, IDM_NAV_BACK, IDM_NAV_FORWARD, IDM_NEXT_PAGE, IDM_OPEN,
+    IDM_OPEN_WITH, IDM_ORIGINAL_COLORS, IDM_PREV_PAGE, IDM_PRINT, IDM_PROPERTIES, IDM_RECENT_BASE,
+    IDM_RECENT_CLEAR, IDM_RECENT_END, IDM_RELOAD, IDM_ROTATE_CCW, IDM_ROTATE_CW, IDM_SELECT_ALL,
+    IDM_SET_DEFAULT, IDM_SHORTCUTS, IDM_SIDEBAR, IDM_TWO_PAGE, IDM_ZOOM_IN, IDM_ZOOM_OUT,
+    MENU_BAR_HEIGHT, TOP_MENUS,
 };
+use crate::pdfium::{FPDF_MATCHCASE, FPDF_MATCHWHOLEWORD};
 use crate::theme::Theme;
 use crate::ui::{
     build_toolbar_layout, d2d_color, draw_icon, find_bar_buttons, find_bar_rect,
@@ -105,7 +107,19 @@ const ZOOM_STEPS: &[f32] = &[
 ];
 
 const BOOKMARK_ROW_H: f32 = 28.0;
+const SIDEBAR_TAB_H: f32 = 34.0;
+const THUMB_ROW_H: f32 = 188.0;
+const THUMB_MAX_W: f32 = 136.0;
+const THUMB_MAX_H: f32 = 152.0;
+const MAX_NAV_HISTORY: usize = 64;
 const SCROLL_SCALE_MAX: f32 = 30_000.0;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Contents,
+    Pages,
+}
 
 #[derive(Clone, Copy)]
 struct PagePos {
@@ -124,9 +138,40 @@ enum FitMode {
 
 #[derive(Clone, Copy)]
 struct TextSelection {
-    page: usize,
-    anchor: i32,
-    focus: i32,
+    anchor_page: usize,
+    anchor_char: i32,
+    focus_page: usize,
+    focus_char: i32,
+}
+
+impl TextSelection {
+    /// Returns ordered `((start_page, start_char), (end_page, end_char))`.
+    fn ordered(self) -> ((usize, i32), (usize, i32)) {
+        if (self.anchor_page, self.anchor_char) <= (self.focus_page, self.focus_char) {
+            ((self.anchor_page, self.anchor_char), (self.focus_page, self.focus_char))
+        } else {
+            ((self.focus_page, self.focus_char), (self.anchor_page, self.anchor_char))
+        }
+    }
+
+    fn range_for_page(self, page: usize, char_count: i32) -> Option<(i32, i32)> {
+        if char_count <= 0 {
+            return None;
+        }
+        let ((sp, sc), (ep, ec)) = self.ordered();
+        if page < sp || page > ep {
+            return None;
+        }
+        if sp == ep {
+            Some((sc, ec))
+        } else if page == sp {
+            Some((sc, char_count - 1))
+        } else if page == ep {
+            Some((0, ec))
+        } else {
+            Some((0, char_count - 1))
+        }
+    }
 }
 
 struct SearchState {
@@ -230,6 +275,7 @@ pub struct App {
     pub config: AppConfig,
     doc: Option<Document>,
     cache: PageBitmapCache,
+    thumb_cache: PageBitmapCache,
 
     page_positions: Vec<PagePos>,
     doc_total_h: f32,
@@ -245,15 +291,24 @@ pub struct App {
     current_page: usize,
 
     sidebar_open: bool,
+    sidebar_tab: SidebarTab,
     sidebar_scroll: f32,
+    thumb_scroll: f32,
     hovered_bookmark: Option<usize>,
+    hovered_thumb: Option<usize>,
 
     find_open: bool,
+    find_case: bool,
+    find_whole: bool,
     search: SearchState,
+
+    nav_back: Vec<(usize, f32)>,
+    nav_forward: Vec<(usize, f32)>,
 
     hovered_menu: Option<usize>,
     active_menu: Option<usize>,
     hovered_btn: Option<ToolBtn>,
+    hovered_link: Option<LinkTarget>,
     tracking_mouse: bool,
     cursor_kind: CursorKind,
 
@@ -263,6 +318,7 @@ pub struct App {
     last_mouse_x: f32,
     drag_start: Option<(f32, f32)>,
     context_image: Option<(usize, f32, f32)>,
+    context_link: Option<String>,
 
     fullscreen: bool,
     saved_placement: Option<WINDOWPLACEMENT>,
@@ -376,6 +432,7 @@ impl App {
             config,
             doc: None,
             cache: PageBitmapCache::new(CACHE_BUDGET_BYTES),
+            thumb_cache: PageBitmapCache::new(THUMB_CACHE_BUDGET_BYTES),
             page_positions: Vec::new(),
             doc_total_h: 0.0,
             doc_max_w: 0.0,
@@ -388,13 +445,21 @@ impl App {
             scroll_y: 0.0,
             current_page: 0,
             sidebar_open: false,
+            sidebar_tab: SidebarTab::Contents,
             sidebar_scroll: 0.0,
+            thumb_scroll: 0.0,
             hovered_bookmark: None,
+            hovered_thumb: None,
             find_open: false,
+            find_case: false,
+            find_whole: false,
             search: SearchState::new(),
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
             hovered_menu: None,
             active_menu: None,
             hovered_btn: None,
+            hovered_link: None,
             tracking_mouse: false,
             cursor_kind: CursorKind::Arrow,
             selection: None,
@@ -403,6 +468,7 @@ impl App {
             last_mouse_x: 0.0,
             drag_start: None,
             context_image: None,
+            context_link: None,
             fullscreen: false,
             saved_placement: None,
             saved_style: 0,
@@ -745,6 +811,7 @@ impl App {
 
     fn discard_render_target(&mut self) {
         self.cache.clear();
+        self.thumb_cache.clear();
         self.brush = None;
         self.rt = None;
     }
@@ -857,10 +924,10 @@ impl App {
 
             if self.find_open && self.doc.is_some() {
                 let bar = find_bar_rect(self.win_w_dip - self.scrollbar_w_dip(), self.toolbar_top());
-                let btns = find_bar_buttons(bar);
+                let btns = find_bar_buttons(bar, self.find_case, self.find_whole);
                 let fx = ((bar.left + 12.0) * s).round() as i32;
                 let fy = ((bar.top + 9.0) * s).round() as i32;
-                let fw = ((btns[0].x - bar.left - 78.0) * s).round().max(60.0) as i32;
+                let fw = ((btns[0].x - bar.left - 68.0) * s).round().max(60.0) as i32;
                 let fh = ((FIND_BAR_H - 18.0) * s).round().max(14.0) as i32;
                 let _ = SetWindowPos(self.find_edit, None, fx, fy, fw, fh, SWP_NOZORDER);
                 let _ = ShowWindow(self.find_edit, SW_SHOW);
@@ -874,10 +941,9 @@ impl App {
         if self.page_edit.0.is_null() {
             return;
         }
-        let text = if self.doc.is_some() {
-            format!("{}", self.current_page + 1)
-        } else {
-            String::new()
+        let text = match &self.doc {
+            Some(d) => d.page_display(self.current_page),
+            None => String::new(),
         };
         let w = to_wide(&text);
         self.syncing_page_edit = true;
@@ -1113,8 +1179,12 @@ impl App {
         self.scroll_x = self.scroll_x.clamp(0.0, max_x);
         let bm_count = self.doc.as_ref().map_or(0, |d| d.bookmarks.len());
         let total_bm_h = bm_count as f32 * BOOKMARK_ROW_H + 16.0;
-        let max_s = (total_bm_h - (self.win_h_dip - self.toolbar_top() - 34.0)).max(0.0);
+        let max_s = (total_bm_h - (self.win_h_dip - self.toolbar_top() - SIDEBAR_TAB_H)).max(0.0);
         self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, max_s);
+        let page_count = self.doc.as_ref().map_or(0, |d| d.page_count());
+        let total_thumb_h = page_count as f32 * THUMB_ROW_H + 12.0;
+        let max_ts = (total_thumb_h - (self.win_h_dip - self.toolbar_top() - SIDEBAR_TAB_H)).max(0.0);
+        self.thumb_scroll = self.thumb_scroll.clamp(0.0, max_ts);
         if update_page {
             self.update_current_page_from_scroll();
         }
@@ -1203,11 +1273,19 @@ impl App {
         }
 
         self.cache.clear();
+        self.thumb_cache.clear();
         self.search.clear();
         self.selection = None;
         self.selecting = false;
         self.context_image = None;
+        self.context_link = None;
+        self.hovered_link = None;
+        self.nav_back.clear();
+        self.nav_forward.clear();
         self.sidebar_scroll = 0.0;
+        self.thumb_scroll = 0.0;
+        self.hovered_bookmark = None;
+        self.hovered_thumb = None;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         self.current_page = 0;
@@ -1228,8 +1306,14 @@ impl App {
         } else {
             self.rotate = 0;
             self.fit_mode = FitMode::Width;
-            // Show Contents panel automatically when the PDF includes bookmarks/outline.
-            self.sidebar_open = !doc.bookmarks.is_empty();
+            // Show Contents panel automatically when bookmarks exist; otherwise default tab to Pages.
+            if !doc.bookmarks.is_empty() {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Contents;
+            } else {
+                self.sidebar_open = false;
+                self.sidebar_tab = SidebarTab::Pages;
+            }
             self.config.last_page_for(&doc.path)
         };
 
@@ -1268,14 +1352,22 @@ impl App {
         }
         self.doc = None;
         self.cache.clear();
+        self.thumb_cache.clear();
         self.discard_render_target();
         self.search.clear();
         self.selection = None;
         self.selecting = false;
         self.context_image = None;
+        self.context_link = None;
+        self.hovered_link = None;
+        self.nav_back.clear();
+        self.nav_forward.clear();
         self.find_open = false;
         self.sidebar_open = false;
         self.sidebar_scroll = 0.0;
+        self.thumb_scroll = 0.0;
+        self.hovered_bookmark = None;
+        self.hovered_thumb = None;
         self.page_positions.clear();
         self.doc_total_h = 0.0;
         self.doc_max_w = 0.0;
@@ -1305,9 +1397,10 @@ impl App {
             .unwrap_or(0);
         if count > 0 {
             self.selection = Some(TextSelection {
-                page,
-                anchor: 0,
-                focus: count - 1,
+                anchor_page: page,
+                anchor_char: 0,
+                focus_page: page,
+                focus_char: count - 1,
             });
             self.invalidate();
             self.show_toast("Selected page text");
@@ -1323,6 +1416,67 @@ impl App {
             rotate: self.rotate,
             keep_fit: self.fit_mode != FitMode::None,
         })
+    }
+
+    fn push_nav_history(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        let cur = (self.current_page, self.scroll_y);
+        let duplicate = self
+            .nav_back
+            .last()
+            .is_some_and(|&(p, y)| p == cur.0 && (y - cur.1).abs() < 40.0);
+        if !duplicate {
+            if self.nav_back.len() >= MAX_NAV_HISTORY {
+                self.nav_back.remove(0);
+            }
+            self.nav_back.push(cur);
+        }
+        self.nav_forward.clear();
+    }
+
+    fn navigate_to_page(&mut self, index: usize) {
+        if self.page_positions.is_empty() {
+            return;
+        }
+        let idx = index.min(self.page_positions.len() - 1);
+        if idx != self.current_page {
+            self.push_nav_history();
+        }
+        self.jump_to_page(idx);
+    }
+
+    fn nav_go_back(&mut self) {
+        let Some((page, sy)) = self.nav_back.pop() else {
+            return;
+        };
+        if self.nav_forward.len() >= MAX_NAV_HISTORY {
+            self.nav_forward.remove(0);
+        }
+        self.nav_forward.push((self.current_page, self.scroll_y));
+        self.scroll_y = sy;
+        self.current_page = page.min(self.page_positions.len().saturating_sub(1));
+        self.clamp_scroll_internal(false);
+        self.update_scrollbar();
+        self.sync_page_edit();
+        self.invalidate();
+    }
+
+    fn nav_go_forward(&mut self) {
+        let Some((page, sy)) = self.nav_forward.pop() else {
+            return;
+        };
+        if self.nav_back.len() >= MAX_NAV_HISTORY {
+            self.nav_back.remove(0);
+        }
+        self.nav_back.push((self.current_page, self.scroll_y));
+        self.scroll_y = sy;
+        self.current_page = page.min(self.page_positions.len().saturating_sub(1));
+        self.clamp_scroll_internal(false);
+        self.update_scrollbar();
+        self.sync_page_edit();
+        self.invalidate();
     }
 
     fn jump_to_page(&mut self, index: usize) {
@@ -1400,6 +1554,7 @@ impl App {
         self.rotate = (self.rotate + steps_cw).rem_euclid(4);
         self.selection = None;
         self.cache.clear(); // Drop stale-rotation bitmaps immediately to keep RAM low.
+        self.thumb_cache.clear();
         if self.fit_mode != FitMode::None {
             self.recompute_fit_zoom();
         }
@@ -1422,6 +1577,7 @@ impl App {
         self.config.set_dark_mode(dark);
         self.config.save_if_dirty();
         self.cache.clear();
+        self.thumb_cache.clear();
         unsafe {
             if !self.edit_bg_brush.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(self.edit_bg_brush.0));
@@ -1439,6 +1595,7 @@ impl App {
         self.config.set_original_colors(self.original_colors);
         self.config.save_if_dirty();
         self.cache.clear();
+        self.thumb_cache.clear();
         self.show_toast(if self.original_colors {
             "Original page colors"
         } else {
@@ -1575,6 +1732,28 @@ impl App {
         self.invalidate();
     }
 
+    fn search_flags(&self) -> u32 {
+        let mut flags = 0;
+        if self.find_case {
+            flags |= FPDF_MATCHCASE;
+        }
+        if self.find_whole {
+            flags |= FPDF_MATCHWHOLEWORD;
+        }
+        flags
+    }
+
+    fn restart_search_if_active(&mut self) {
+        if !self.search.query.is_empty() {
+            let q = self.search.query.clone();
+            self.search.start(&q);
+            self.schedule_search_timer();
+            self.invalidate();
+        } else {
+            self.invalidate();
+        }
+    }
+
     fn run_search_step(&mut self, gen: usize) {
         if !self.search.in_progress || (self.search.generation as usize) != gen {
             unsafe {
@@ -1582,6 +1761,7 @@ impl App {
             }
             return;
         }
+        let flags = self.search_flags();
         let Some(doc) = self.doc.as_mut() else {
             self.search.in_progress = false;
             unsafe {
@@ -1594,7 +1774,7 @@ impl App {
         let prev_len = self.search.matches.len();
 
         for p in self.search.next_page..batch_end {
-            doc.search_page(p, &self.search.query_utf16, &mut self.search.matches);
+            doc.search_page(p, &self.search.query_utf16, flags, &mut self.search.matches);
         }
         self.search.next_page = batch_end;
 
@@ -1667,14 +1847,7 @@ impl App {
         self.update_scrollbar();
     }
 
-    fn copy_selection(&mut self) {
-        let Some(sel) = self.selection else {
-            return;
-        };
-        let Some(doc) = self.doc.as_mut() else {
-            return;
-        };
-        let text = doc.extract_text(sel.page, sel.anchor, sel.focus);
+    fn copy_text_to_clipboard(&mut self, text: &str, toast: &str) {
         if text.is_empty() {
             return;
         }
@@ -1702,9 +1875,36 @@ impl App {
                     }
                 }
                 let _ = CloseClipboard();
-                self.show_toast("Copied to clipboard");
+                self.show_toast(toast);
             }
         }
+    }
+
+    fn copy_context_link(&mut self) {
+        if let Some(url) = self.context_link.clone() {
+            self.copy_text_to_clipboard(&url, "Link copied to clipboard");
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let ((sp, _), (ep, _)) = sel.ordered();
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(doc) = self.doc.as_mut() {
+            for p in sp..=ep {
+                let cc = doc.char_count(p);
+                if let Some((lo, hi)) = sel.range_for_page(p, cc) {
+                    let s = doc.extract_text(p, lo, hi);
+                    if !s.is_empty() {
+                        parts.push(s);
+                    }
+                }
+            }
+        }
+        let joined = parts.join("\r\n\r\n");
+        self.copy_text_to_clipboard(&joined, "Copied to clipboard");
     }
 
     fn handle_action(&mut self, btn: ToolBtn) -> Option<DeferredAction> {
@@ -1752,6 +1952,14 @@ impl App {
                 if self.doc.is_some() {
                     return Some(DeferredAction::Print);
                 }
+            }
+            ToolBtn::FindCase => {
+                self.find_case = !self.find_case;
+                self.restart_search_if_active();
+            }
+            ToolBtn::FindWhole => {
+                self.find_whole = !self.find_whole;
+                self.restart_search_if_active();
             }
             ToolBtn::FindPrev => self.step_search_match(-1),
             ToolBtn::FindNext => self.step_search_match(1),
@@ -1884,6 +2092,8 @@ impl App {
             has_matches: !self.search.matches.is_empty(),
             can_prev,
             can_next,
+            can_back: !self.nav_back.is_empty(),
+            can_forward: !self.nav_forward.is_empty(),
             fit_width: self.fit_mode == FitMode::Width,
             fit_page: self.fit_mode == FitMode::Page,
             two_page: self.two_page,
@@ -1893,6 +2103,7 @@ impl App {
             fullscreen: self.fullscreen,
             open_with_registered: assoc::is_registered(),
             has_image: self.context_image.is_some(),
+            has_link: self.context_link.is_some(),
         }
     }
 
@@ -1928,7 +2139,7 @@ impl App {
         }
         if self.find_open && self.doc.is_some() {
             let bar = find_bar_rect(self.win_w_dip - self.scrollbar_w_dip(), self.toolbar_top());
-            for b in find_bar_buttons(bar) {
+            for b in find_bar_buttons(bar, self.find_case, self.find_whole) {
                 if b.contains(x, y) {
                     return Some(b.id);
                 }
@@ -1937,15 +2148,43 @@ impl App {
         None
     }
 
+    fn hit_test_sidebar_tab(&self, x: f32, y: f32) -> Option<SidebarTab> {
+        let sw = self.sidebar_w();
+        let top = self.toolbar_top();
+        if sw <= 0.0 || x >= sw || y < top || y > top + SIDEBAR_TAB_H {
+            return None;
+        }
+        if x < sw * 0.5 {
+            Some(SidebarTab::Contents)
+        } else {
+            Some(SidebarTab::Pages)
+        }
+    }
+
     fn hit_test_bookmark(&self, x: f32, y: f32) -> Option<usize> {
         let sw = self.sidebar_w();
         let top = self.toolbar_top();
-        if sw <= 0.0 || x >= sw || y <= top + 34.0 {
+        if sw <= 0.0 || self.sidebar_tab != SidebarTab::Contents || x >= sw || y <= top + SIDEBAR_TAB_H {
             return None;
         }
         let doc = self.doc.as_ref()?;
-        let row = ((y - (top + 34.0) + self.sidebar_scroll) / BOOKMARK_ROW_H).floor() as isize;
+        let row = ((y - (top + SIDEBAR_TAB_H) + self.sidebar_scroll) / BOOKMARK_ROW_H).floor() as isize;
         if row >= 0 && (row as usize) < doc.bookmarks.len() {
+            Some(row as usize)
+        } else {
+            None
+        }
+    }
+
+    fn hit_test_thumb(&self, x: f32, y: f32) -> Option<usize> {
+        let sw = self.sidebar_w();
+        let top = self.toolbar_top();
+        if sw <= 0.0 || self.sidebar_tab != SidebarTab::Pages || x >= sw || y <= top + SIDEBAR_TAB_H {
+            return None;
+        }
+        let doc = self.doc.as_ref()?;
+        let row = ((y - (top + SIDEBAR_TAB_H) + self.thumb_scroll) / THUMB_ROW_H).floor() as isize;
+        if row >= 0 && (row as usize) < doc.page_count() {
             Some(row as usize)
         } else {
             None
@@ -2036,6 +2275,10 @@ impl App {
         }
         if self.find_open && self.doc.is_some() {
             self.draw_find_bar(&rt, &brush);
+            self.draw_find_tooltip(&rt, &brush);
+        }
+        if self.hovered_link.is_some() && self.toast.is_none() {
+            self.draw_link_preview(&rt, &brush);
         }
         if let Some(toast) = &self.toast {
             self.draw_toast(&rt, &brush, toast);
@@ -2268,13 +2511,18 @@ impl App {
                 }
             }
 
-            // Text selection highlights
+            // Cross-page text selection highlights
             if let Some(sel) = self.selection {
-                if sel.page == idx {
+                let cc = self
+                    .doc
+                    .as_mut()
+                    .map(|d| d.char_count(idx))
+                    .unwrap_or(0);
+                if let Some((lo, hi)) = sel.range_for_page(idx, cc) {
                     let rects = self
                         .doc
                         .as_mut()
-                        .map(|d| d.selection_rects(idx, sel.anchor, sel.focus))
+                        .map(|d| d.selection_rects(idx, lo, hi))
                         .unwrap_or_default();
                     unsafe {
                         brush.SetColor(&d2d_color(self.theme.select_fill));
@@ -2566,9 +2814,10 @@ impl App {
         }
     }
 
-    fn draw_sidebar(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
+    fn draw_sidebar(&mut self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
         let top = self.toolbar_top();
         let sw = SIDEBAR_WIDTH;
+        let half = sw * 0.5;
         unsafe {
             brush.SetColor(&d2d_color(self.theme.sidebar_bg));
             rt.FillRectangle(
@@ -2592,35 +2841,64 @@ impl App {
                 None,
             );
 
-            let hdr = to_wide("Contents");
-            brush.SetColor(&d2d_color(self.theme.text_muted));
-            rt.DrawText(
-                &hdr[..hdr.len() - 1],
-                &self.fmt_ui,
-                &D2D_RECT_F {
-                    left: 14.0,
-                    top: top + 6.0,
-                    right: sw - 12.0,
-                    bottom: top + 30.0,
-                },
-                brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-            );
+            // Compact 2-tab header: Contents | Pages
+            let tabs = [
+                (SidebarTab::Contents, "Contents", 0.0, half),
+                (SidebarTab::Pages, "Pages", half, sw - 1.0),
+            ];
+            for (tab, label, lx, rx) in tabs {
+                let active = self.sidebar_tab == tab;
+                let w = to_wide(label);
+                brush.SetColor(&d2d_color(if active {
+                    self.theme.text
+                } else {
+                    self.theme.text_muted
+                }));
+                rt.DrawText(
+                    &w[..w.len() - 1],
+                    &self.fmt_ui_center,
+                    &D2D_RECT_F {
+                        left: lx,
+                        top,
+                        right: rx,
+                        bottom: top + SIDEBAR_TAB_H - 2.0,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+                if active {
+                    brush.SetColor(&d2d_color(self.theme.accent));
+                    rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: lx + 12.0,
+                            top: top + SIDEBAR_TAB_H - 2.5,
+                            right: rx - 12.0,
+                            bottom: top + SIDEBAR_TAB_H - 0.5,
+                        },
+                        brush,
+                    );
+                }
+            }
             brush.SetColor(&d2d_color(self.theme.border));
             rt.DrawLine(
                 D2D_POINT_2F {
-                    x: 12.0,
-                    y: top + 33.5,
+                    x: 0.0,
+                    y: top + SIDEBAR_TAB_H - 0.5,
                 },
                 D2D_POINT_2F {
-                    x: sw - 12.0,
-                    y: top + 33.5,
+                    x: sw - 1.0,
+                    y: top + SIDEBAR_TAB_H - 0.5,
                 },
                 brush,
                 1.0,
                 None,
             );
+        }
+
+        if self.sidebar_tab == SidebarTab::Pages {
+            self.draw_sidebar_thumbs(rt, brush);
+            return;
         }
 
         let Some(doc) = &self.doc else {
@@ -2635,9 +2913,9 @@ impl App {
                     &self.fmt_ui_center,
                     &D2D_RECT_F {
                         left: 12.0,
-                        top: top + 48.0,
+                        top: top + SIDEBAR_TAB_H + 16.0,
                         right: sw - 12.0,
-                        bottom: top + 76.0,
+                        bottom: top + SIDEBAR_TAB_H + 44.0,
                     },
                     brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -2651,7 +2929,7 @@ impl App {
             rt.PushAxisAlignedClip(
                 &D2D_RECT_F {
                     left: 0.0,
-                    top: top + 34.0,
+                    top: top + SIDEBAR_TAB_H,
                     right: sw - 1.0,
                     bottom: self.win_h_dip,
                 },
@@ -2660,8 +2938,8 @@ impl App {
         }
 
         for (i, bm) in doc.bookmarks.iter().enumerate() {
-            let ry = top + 36.0 + i as f32 * BOOKMARK_ROW_H - self.sidebar_scroll;
-            if ry + BOOKMARK_ROW_H < top + 34.0 {
+            let ry = top + SIDEBAR_TAB_H + 2.0 + i as f32 * BOOKMARK_ROW_H - self.sidebar_scroll;
+            if ry + BOOKMARK_ROW_H < top + SIDEBAR_TAB_H {
                 continue;
             }
             if ry > self.win_h_dip {
@@ -2714,13 +2992,13 @@ impl App {
                     windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
                 );
                 if let Some(p) = bm.page_index {
-                    let pn = to_wide(&format!("{}", p + 1));
+                    let pn = to_wide(&doc.page_display(p));
                     brush.SetColor(&d2d_color(self.theme.text_muted));
                     rt.DrawText(
                         &pn[..pn.len() - 1],
                         &self.fmt_ui_small,
                         &D2D_RECT_F {
-                            left: sw - 42.0,
+                            left: sw - 48.0,
                             top: ry,
                             right: sw - 12.0,
                             bottom: ry + BOOKMARK_ROW_H,
@@ -2736,9 +3014,261 @@ impl App {
         unsafe { rt.PopAxisAlignedClip() };
     }
 
+    fn draw_sidebar_thumbs(&mut self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
+        let top = self.toolbar_top();
+        let sw = SIDEBAR_WIDTH;
+        let Some(count) = self.doc.as_ref().map(|d| d.page_count()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let dark = self.theme.is_dark;
+        let invert = !self.original_colors;
+        let rotate = self.rotate;
+        let dpi = self.dpi_scale;
+
+        self.thumb_cache.begin_frame();
+        unsafe {
+            rt.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: top + SIDEBAR_TAB_H,
+                    right: sw - 1.0,
+                    bottom: self.win_h_dip,
+                },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
+
+        let start_idx = ((self.thumb_scroll / THUMB_ROW_H).floor().max(0.0) as usize).min(count - 1);
+        for idx in start_idx..count {
+            let ry = top + SIDEBAR_TAB_H + 8.0 + idx as f32 * THUMB_ROW_H - self.thumb_scroll;
+            if ry > self.win_h_dip {
+                break;
+            }
+            let (pw, ph) = self
+                .doc
+                .as_ref()
+                .map(|d| d.rotated_page_size(idx, rotate))
+                .unwrap_or((612.0, 792.0));
+            let s = (THUMB_MAX_W / pw.max(1.0)).min(THUMB_MAX_H / ph.max(1.0));
+            let tw = (pw * s).max(20.0);
+            let th = (ph * s).max(20.0);
+            let tx = (sw - tw) * 0.5;
+            let ty = ry + (THUMB_MAX_H - th) * 0.5;
+            let card_rect = D2D_RECT_F {
+                left: tx - 6.0,
+                top: ry - 4.0,
+                right: tx + tw + 6.0,
+                bottom: ry + THUMB_MAX_H + 24.0,
+            };
+            let is_cur = idx == self.current_page;
+            let is_hov = self.hovered_thumb == Some(idx);
+            if is_cur || is_hov {
+                unsafe {
+                    brush.SetColor(&d2d_color(if is_cur {
+                        self.theme.btn_active
+                    } else {
+                        self.theme.btn_hover
+                    }));
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: card_rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        brush,
+                    );
+                }
+            }
+
+            let img_rect = D2D_RECT_F {
+                left: tx,
+                top: ty,
+                right: tx + tw,
+                bottom: ty + th,
+            };
+            let pix_w = (tw * dpi).round().clamp(16.0, 220.0) as u32;
+            let pix_h = (th * dpi).round().clamp(16.0, 260.0) as u32;
+            let key = PageCacheKey {
+                page_index: idx,
+                width: pix_w,
+                height: pix_h,
+                tile_x: 0,
+                tile_y: 0,
+                full_w: pix_w,
+                full_h: pix_h,
+                rotate,
+                dark_mode: dark,
+                invert_colors: invert,
+            };
+            let bmp = if let Some(b) = self.thumb_cache.get_exact(key) {
+                Some(b)
+            } else if let Some(doc) = &self.doc {
+                doc.render_page_region_bgrx(
+                    idx, pix_w, pix_h, 0, 0, pix_w, pix_h, rotate, dark, invert,
+                )
+                .and_then(|pixels| {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    let created = unsafe {
+                        rt.CreateBitmap(
+                            D2D_SIZE_U {
+                                width: pix_w,
+                                height: pix_h,
+                            },
+                            Some(pixels.as_ptr() as *const _),
+                            pix_w * 4,
+                            &props,
+                        )
+                        .ok()
+                    };
+                    if let Some(b) = created {
+                        self.thumb_cache.insert(key, b.clone());
+                        Some(b)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            unsafe {
+                brush.SetColor(&d2d_color(self.theme.page_shadow));
+                rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: img_rect.left + 1.5,
+                        top: img_rect.top + 2.0,
+                        right: img_rect.right + 1.5,
+                        bottom: img_rect.bottom + 2.0,
+                    },
+                    brush,
+                );
+                if let Some(b) = bmp {
+                    rt.DrawBitmap(
+                        &b,
+                        Some(&img_rect),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else {
+                    let paper = if dark && invert { 0x1E1E22 } else { 0xFFFFFF };
+                    brush.SetColor(&d2d_color(crate::theme::Rgba::hex(paper)));
+                    rt.FillRectangle(&img_rect, brush);
+                }
+                brush.SetColor(&d2d_color(if is_cur {
+                    self.theme.accent
+                } else {
+                    self.theme.page_border
+                }));
+                rt.DrawRectangle(&img_rect, brush, if is_cur { 1.8 } else { 1.0 }, None);
+
+                let lbl_txt = self
+                    .doc
+                    .as_ref()
+                    .map(|d| d.page_display(idx))
+                    .unwrap_or_else(|| (idx + 1).to_string());
+                let lw = to_wide(&lbl_txt);
+                brush.SetColor(&d2d_color(if is_cur {
+                    self.theme.accent
+                } else {
+                    self.theme.text_muted
+                }));
+                rt.DrawText(
+                    &lw[..lw.len() - 1],
+                    &self.fmt_ui_center,
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: ry + THUMB_MAX_H + 3.0,
+                        right: sw,
+                        bottom: ry + THUMB_MAX_H + 22.0,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        unsafe { rt.PopAxisAlignedClip() };
+    }
+
+    fn draw_link_preview(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
+        let Some(target) = &self.hovered_link else {
+            return;
+        };
+        let label = match target {
+            LinkTarget::Uri(u) => u.clone(),
+            LinkTarget::Page(p) => {
+                let disp = self
+                    .doc
+                    .as_ref()
+                    .map(|d| d.page_display(*p))
+                    .unwrap_or_else(|| (*p + 1).to_string());
+                format!("Go to page {disp}")
+            }
+        };
+        let (vleft, _, vw, _) = self.viewport();
+        let max_w = (vw - 24.0).clamp(120.0, 520.0);
+        let tw = (label.chars().count() as f32 * 6.8 + 20.0).clamp(80.0, max_w);
+        let th = 26.0;
+        let rect = D2D_RECT_F {
+            left: vleft + 12.0,
+            top: self.win_h_dip - th - 12.0,
+            right: vleft + 12.0 + tw,
+            bottom: self.win_h_dip - 12.0,
+        };
+        unsafe {
+            brush.SetColor(&d2d_color(self.theme.find_bg));
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                brush,
+            );
+            brush.SetColor(&d2d_color(self.theme.border));
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                brush,
+                1.0,
+                None,
+            );
+            let w = to_wide(&label);
+            brush.SetColor(&d2d_color(self.theme.text_muted));
+            rt.DrawText(
+                &w[..w.len() - 1],
+                &self.fmt_ui,
+                &D2D_RECT_F {
+                    left: rect.left + 10.0,
+                    top: rect.top,
+                    right: rect.right - 10.0,
+                    bottom: rect.bottom,
+                },
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
     fn draw_find_bar(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
         let bar = find_bar_rect(self.win_w_dip - self.scrollbar_w_dip(), self.toolbar_top());
-        let btns = find_bar_buttons(bar);
+        let btns = find_bar_buttons(bar, self.find_case, self.find_whole);
         unsafe {
             brush.SetColor(&d2d_color(self.theme.page_shadow));
             rt.FillRoundedRectangle(
@@ -2799,9 +3329,9 @@ impl App {
                     &cw[..cw.len() - 1],
                     &self.fmt_ui_small,
                     &D2D_RECT_F {
-                        left: btns[0].x - 62.0,
+                        left: btns[0].x - 65.0,
                         top: bar.top,
-                        right: btns[0].x - 6.0,
+                        right: btns[0].x - 10.0,
                         bottom: bar.bottom,
                     },
                     brush,
@@ -2811,10 +3341,31 @@ impl App {
             }
         }
 
+        unsafe {
+            brush.SetColor(&d2d_color(self.theme.border));
+            // Subtle divider separating counter | [Aa] [ab] | [^ v x]
+            let left_sep_x = btns[0].x - 5.0;
+            let right_sep_x = btns[2].x - 3.5;
+            for sx in [left_sep_x, right_sep_x] {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: sx, y: bar.top + 9.0 },
+                    D2D_POINT_2F { x: sx, y: bar.bottom - 9.0 },
+                    brush,
+                    1.0,
+                    None,
+                );
+            }
+        }
+
         for btn in &btns {
-            if self.hovered_btn == Some(btn.id) {
+            let hov = self.hovered_btn == Some(btn.id);
+            if btn.active || hov {
                 unsafe {
-                    brush.SetColor(&d2d_color(self.theme.btn_hover));
+                    brush.SetColor(&d2d_color(if btn.active {
+                        self.theme.btn_active
+                    } else {
+                        self.theme.btn_hover
+                    }));
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: btn.d2d(),
@@ -2825,14 +3376,126 @@ impl App {
                     );
                 }
             }
-            draw_icon(
-                rt,
-                &self.d2d_factory,
-                self.stroke_style.as_ref(),
+            match btn.id {
+                ToolBtn::FindCase | ToolBtn::FindWhole => {
+                    let is_whole = btn.id == ToolBtn::FindWhole;
+                    let txt = if is_whole { "ab" } else { "Aa" };
+                    let w = to_wide(txt);
+                    let fg = if btn.active {
+                        self.theme.accent
+                    } else {
+                        self.theme.text_muted
+                    };
+                    let mut tr = btn.d2d();
+                    if is_whole {
+                        tr.top -= 1.5;
+                        tr.bottom -= 1.5;
+                    }
+                    unsafe {
+                        brush.SetColor(&d2d_color(fg));
+                        rt.DrawText(
+                            &w[..w.len() - 1],
+                            &self.fmt_ui_center,
+                            &tr,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                        // Underlined word-boundary bracket under "ab" (VS Code style)
+                        if is_whole {
+                            let bl = btn.x + 4.5;
+                            let br = btn.x + btn.w - 4.5;
+                            let by = btn.y + btn.h - 4.5;
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: bl, y: by - 3.0 },
+                                D2D_POINT_2F { x: bl, y: by },
+                                brush,
+                                1.2,
+                                None,
+                            );
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: bl, y: by },
+                                D2D_POINT_2F { x: br, y: by },
+                                brush,
+                                1.2,
+                                None,
+                            );
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: br, y: by - 3.0 },
+                                D2D_POINT_2F { x: br, y: by },
+                                brush,
+                                1.2,
+                                None,
+                            );
+                        }
+                    }
+                }
+                _ => draw_icon(
+                    rt,
+                    &self.d2d_factory,
+                    self.stroke_style.as_ref(),
+                    brush,
+                    btn.id,
+                    btn,
+                    &self.theme,
+                ),
+            }
+        }
+    }
+
+    fn draw_find_tooltip(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush) {
+        let Some(hov) = self.hovered_btn else {
+            return;
+        };
+        let label = match hov {
+            ToolBtn::FindCase => "Match Case",
+            ToolBtn::FindWhole => "Whole Word",
+            ToolBtn::FindPrev => "Previous match (Shift+F3)",
+            ToolBtn::FindNext => "Next match (F3)",
+            ToolBtn::FindClose => "Close (Esc)",
+            _ => return,
+        };
+        let bar = find_bar_rect(self.win_w_dip - self.scrollbar_w_dip(), self.toolbar_top());
+        let btns = find_bar_buttons(bar, self.find_case, self.find_whole);
+        let Some(btn) = btns.iter().find(|b| b.id == hov) else {
+            return;
+        };
+        let tw = (label.len() as f32 * 6.9 + 18.0).clamp(76.0, 200.0);
+        let th = 24.0;
+        let max_right = self.win_w_dip - self.scrollbar_w_dip() - 8.0;
+        let mut lx = btn.x + (btn.w - tw) * 0.5;
+        if lx + tw > max_right {
+            lx = max_right - tw;
+        }
+        if lx < 8.0 {
+            lx = 8.0;
+        }
+        let ly = bar.bottom + 6.0;
+        let rect = D2D_RECT_F {
+            left: lx,
+            top: ly,
+            right: lx + tw,
+            bottom: ly + th,
+        };
+        unsafe {
+            brush.SetColor(&d2d_color(self.theme.toast_bg));
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
                 brush,
-                btn.id,
-                btn,
-                &self.theme,
+            );
+            let w = to_wide(label);
+            brush.SetColor(&d2d_color(self.theme.toast_text));
+            rt.DrawText(
+                &w[..w.len() - 1],
+                &self.fmt_ui_center,
+                &rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         }
     }
@@ -2998,18 +3661,40 @@ impl App {
                             .unwrap_or(false);
                         if hit { Some((p, nx, ny)) } else { None }
                     });
+                    self.context_link = match self.hit_test_link(mx, my) {
+                        Some(LinkTarget::Uri(u)) => Some(u),
+                        _ => None,
+                    };
                     return (Some(LRESULT(0)), Some(DeferredAction::ContextMenu(sx, sy)));
                 }
                 (None, None)
             }
             WM_SYSKEYDOWN => {
                 let vk = wparam.0 as u32;
+                if vk == 0x25 {
+                    // Alt+Left -> Back
+                    self.nav_go_back();
+                    return (Some(LRESULT(0)), None);
+                } else if vk == 0x27 {
+                    // Alt+Right -> Forward
+                    self.nav_go_forward();
+                    return (Some(LRESULT(0)), None);
+                }
                 if !self.fullscreen {
                     if let Some(idx) = TOP_MENUS.iter().position(|m| m.alt_vk == vk) {
                         return (Some(LRESULT(0)), Some(DeferredAction::OpenMenu(idx)));
                     }
                 }
                 (None, None)
+            }
+            WM_XBUTTONDOWN => {
+                let xbtn = (wparam.0 >> 16) & 0xFFFF;
+                if xbtn == 1 {
+                    self.nav_go_back();
+                } else if xbtn == 2 {
+                    self.nav_go_forward();
+                }
+                (Some(LRESULT(1)), None)
             }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
@@ -3079,6 +3764,10 @@ impl App {
                             .recent
                             .get(i - IDM_RECENT_BASE)
                             .map(|e| DeferredAction::OpenPath(e.path.clone())),
+                        IDM_COPY_LINK => {
+                            self.copy_context_link();
+                            None
+                        }
                         IDM_COPY_IMAGE => {
                             self.copy_context_image();
                             None
@@ -3151,18 +3840,26 @@ impl App {
                             self.toggle_fullscreen();
                             None
                         }
+                        IDM_NAV_BACK => {
+                            self.nav_go_back();
+                            None
+                        }
+                        IDM_NAV_FORWARD => {
+                            self.nav_go_forward();
+                            None
+                        }
                         IDM_PREV_PAGE => self.handle_action(ToolBtn::PrevPage),
                         IDM_NEXT_PAGE => self.handle_action(ToolBtn::NextPage),
                         IDM_FIRST_PAGE => {
                             if self.doc.is_some() {
-                                self.jump_to_page(0);
+                                self.navigate_to_page(0);
                             }
                             None
                         }
                         IDM_LAST_PAGE => {
                             if let Some(d) = &self.doc {
                                 if d.page_count() > 0 {
-                                    self.jump_to_page(d.page_count() - 1);
+                                    self.navigate_to_page(d.page_count() - 1);
                                 }
                             }
                             None
@@ -3237,9 +3934,8 @@ impl App {
                                     if let Some(doc) = self.doc.as_mut() {
                                         if let Some(ci) = doc.char_index_at_norm(page, nx, ny, rotate, 8.0) {
                                             if let Some(sel) = &mut self.selection {
-                                                if sel.page == page {
-                                                    sel.focus = ci;
-                                                }
+                                                sel.focus_page = page;
+                                                sel.focus_char = ci;
                                             }
                                         }
                                     }
@@ -3287,11 +3983,21 @@ impl App {
                     self.set_zoom(self.zoom * factor, Some(my));
                 } else if self.sidebar_w() > 0.0 && mx < self.sidebar_w() && my > self.toolbar_top()
                 {
-                    let bm_count = self.doc.as_ref().map_or(0, |d| d.bookmarks.len());
-                    let total_bm_h = bm_count as f32 * BOOKMARK_ROW_H + 16.0;
-                    let max_s = (total_bm_h - (self.win_h_dip - self.toolbar_top() - 34.0)).max(0.0);
-                    self.sidebar_scroll =
-                        (self.sidebar_scroll - (delta / 120.0) * 60.0).clamp(0.0, max_s);
+                    if self.sidebar_tab == SidebarTab::Pages {
+                        let count = self.doc.as_ref().map_or(0, |d| d.page_count());
+                        let total_th = count as f32 * THUMB_ROW_H + 12.0;
+                        let max_ts =
+                            (total_th - (self.win_h_dip - self.toolbar_top() - SIDEBAR_TAB_H)).max(0.0);
+                        self.thumb_scroll =
+                            (self.thumb_scroll - (delta / 120.0) * 96.0).clamp(0.0, max_ts);
+                    } else {
+                        let bm_count = self.doc.as_ref().map_or(0, |d| d.bookmarks.len());
+                        let total_bm_h = bm_count as f32 * BOOKMARK_ROW_H + 16.0;
+                        let max_s =
+                            (total_bm_h - (self.win_h_dip - self.toolbar_top() - SIDEBAR_TAB_H)).max(0.0);
+                        self.sidebar_scroll =
+                            (self.sidebar_scroll - (delta / 120.0) * 60.0).clamp(0.0, max_s);
+                    }
                     self.invalidate();
                 } else if shift {
                     self.scroll_x -= (delta / 120.0) * 72.0;
@@ -3374,8 +4080,9 @@ impl App {
                         if let Some(doc) = self.doc.as_mut() {
                             if let Some(ci) = doc.char_index_at_norm(page, nx, ny, rotate, 8.0) {
                                 if let Some(sel) = &mut self.selection {
-                                    if sel.page == page && sel.focus != ci {
-                                        sel.focus = ci;
+                                    if sel.focus_page != page || sel.focus_char != ci {
+                                        sel.focus_page = page;
+                                        sel.focus_char = ci;
                                         self.invalidate();
                                     }
                                 }
@@ -3391,17 +4098,43 @@ impl App {
                     None
                 };
                 let new_btn = self.hit_test_button(mx, my);
+                let new_tab = self.hit_test_sidebar_tab(mx, my);
                 let new_bm = self.hit_test_bookmark(mx, my);
+                let new_th = self.hit_test_thumb(mx, my);
+                let new_link = if new_menu.is_none()
+                    && new_btn.is_none()
+                    && new_tab.is_none()
+                    && new_bm.is_none()
+                    && new_th.is_none()
+                {
+                    self.hit_test_link(mx, my)
+                } else {
+                    None
+                };
+                let link_changed = match (&self.hovered_link, &new_link) {
+                    (None, None) => false,
+                    (Some(LinkTarget::Uri(a)), Some(LinkTarget::Uri(b))) => a != b,
+                    (Some(LinkTarget::Page(a)), Some(LinkTarget::Page(b))) => a != b,
+                    _ => true,
+                };
                 let changed = new_menu != self.hovered_menu
                     || new_btn != self.hovered_btn
-                    || new_bm != self.hovered_bookmark;
+                    || new_bm != self.hovered_bookmark
+                    || new_th != self.hovered_thumb
+                    || link_changed;
                 self.hovered_menu = new_menu;
                 self.hovered_btn = new_btn;
                 self.hovered_bookmark = new_bm;
+                self.hovered_thumb = new_th;
+                self.hovered_link = new_link;
 
-                self.cursor_kind = if new_menu.is_some() || new_btn.is_some() || new_bm.is_some() {
-                    CursorKind::Hand
-                } else if self.hit_test_link(mx, my).is_some() {
+                self.cursor_kind = if new_menu.is_some()
+                    || new_btn.is_some()
+                    || new_tab.is_some()
+                    || new_bm.is_some()
+                    || new_th.is_some()
+                    || self.hovered_link.is_some()
+                {
                     CursorKind::Hand
                 } else if self.point_to_page_norm(mx, my).is_some() {
                     CursorKind::IBeam
@@ -3419,10 +4152,14 @@ impl App {
                 if self.hovered_menu.is_some()
                     || self.hovered_btn.is_some()
                     || self.hovered_bookmark.is_some()
+                    || self.hovered_thumb.is_some()
+                    || self.hovered_link.is_some()
                 {
                     self.hovered_menu = None;
                     self.hovered_btn = None;
                     self.hovered_bookmark = None;
+                    self.hovered_thumb = None;
+                    self.hovered_link = None;
                     self.invalidate();
                 }
                 (Some(LRESULT(0)), None)
@@ -3461,6 +4198,19 @@ impl App {
                     let d = self.handle_action(btn);
                     return (Some(LRESULT(0)), d);
                 }
+                if let Some(tab) = self.hit_test_sidebar_tab(mx, my) {
+                    if self.sidebar_tab != tab {
+                        self.sidebar_tab = tab;
+                        self.hovered_bookmark = None;
+                        self.hovered_thumb = None;
+                        if tab == SidebarTab::Contents {
+                            // Release thumbnail RAM immediately when switching back to Contents.
+                            self.thumb_cache.clear();
+                        }
+                        self.invalidate();
+                    }
+                    return (Some(LRESULT(0)), None);
+                }
                 if let Some(bi) = self.hit_test_bookmark(mx, my) {
                     if let Some(page) = self
                         .doc
@@ -3468,12 +4218,16 @@ impl App {
                         .and_then(|d| d.bookmarks.get(bi))
                         .and_then(|b| b.page_index)
                     {
-                        self.jump_to_page(page);
+                        self.navigate_to_page(page);
                     }
                     return (Some(LRESULT(0)), None);
                 }
+                if let Some(ti) = self.hit_test_thumb(mx, my) {
+                    self.navigate_to_page(ti);
+                    return (Some(LRESULT(0)), None);
+                }
 
-                // Start possible link click or text selection
+                // Start possible link click or cross-page text selection
                 self.drag_start = Some((mx, my));
                 if let Some((page, nx, ny)) = self.point_to_page_norm(mx, my) {
                     let rotate = self.rotate;
@@ -3483,9 +4237,10 @@ impl App {
                         .and_then(|d| d.char_index_at_norm(page, nx, ny, rotate, 6.0));
                     if let Some(ci) = ci {
                         self.selection = Some(TextSelection {
-                            page,
-                            anchor: ci,
-                            focus: ci,
+                            anchor_page: page,
+                            anchor_char: ci,
+                            focus_page: page,
+                            focus_char: ci,
                         });
                         self.selecting = true;
                         unsafe { SetCapture(self.hwnd) };
@@ -3519,7 +4274,7 @@ impl App {
                     if let Some(target) = self.hit_test_link(mx, my) {
                         self.selection = None;
                         match target {
-                            LinkTarget::Page(p) => self.jump_to_page(p),
+                            LinkTarget::Page(p) => self.navigate_to_page(p),
                             LinkTarget::Uri(u) => Self::open_uri(&u),
                         }
                     } else {
@@ -3532,7 +4287,7 @@ impl App {
             WM_LBUTTONDBLCLK => {
                 let mx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
-                // Treat rapid clicks on menus, toolbar/find buttons, and bookmarks as normal clicks.
+                // Treat rapid clicks on menus, toolbar/find buttons, sidebar tabs, bookmarks & thumbs as normal clicks.
                 if !self.fullscreen {
                     if let Some(mi) = hit_test_menu_bar(mx, my) {
                         return (Some(LRESULT(0)), Some(DeferredAction::OpenMenu(mi)));
@@ -3542,6 +4297,14 @@ impl App {
                     let d = self.handle_action(btn);
                     return (Some(LRESULT(0)), d);
                 }
+                if let Some(tab) = self.hit_test_sidebar_tab(mx, my) {
+                    self.sidebar_tab = tab;
+                    if tab == SidebarTab::Contents {
+                        self.thumb_cache.clear();
+                    }
+                    self.invalidate();
+                    return (Some(LRESULT(0)), None);
+                }
                 if let Some(bi) = self.hit_test_bookmark(mx, my) {
                     if let Some(page) = self
                         .doc
@@ -3549,8 +4312,12 @@ impl App {
                         .and_then(|d| d.bookmarks.get(bi))
                         .and_then(|b| b.page_index)
                     {
-                        self.jump_to_page(page);
+                        self.navigate_to_page(page);
                     }
+                    return (Some(LRESULT(0)), None);
+                }
+                if let Some(ti) = self.hit_test_thumb(mx, my) {
+                    self.navigate_to_page(ti);
                     return (Some(LRESULT(0)), None);
                 }
                 if let Some((page, nx, ny)) = self.point_to_page_norm(mx, my) {
@@ -3559,9 +4326,10 @@ impl App {
                         if let Some(ci) = doc.char_index_at_norm(page, nx, ny, rotate, 6.0) {
                             if let Some((lo, hi)) = doc.word_bounds(page, ci) {
                                 self.selection = Some(TextSelection {
-                                    page,
-                                    anchor: lo,
-                                    focus: hi,
+                                    anchor_page: page,
+                                    anchor_char: lo,
+                                    focus_page: page,
+                                    focus_char: hi,
                                 });
                                 self.invalidate();
                             }
@@ -3818,17 +4586,19 @@ unsafe extern "system" fn page_edit_proc(
                 return LRESULT(0);
             } else if wparam.0 == 0x0D {
                 let len = GetWindowTextLengthW(hwnd);
-                let parsed = if len > 0 {
+                let raw = if len > 0 {
                     let mut buf = vec![0u16; len as usize + 1];
                     let n = GetWindowTextW(hwnd, &mut buf);
-                    let s = String::from_utf16_lossy(&buf[..n as usize]);
-                    s.trim().parse::<usize>().ok().filter(|&p| p >= 1)
+                    String::from_utf16_lossy(&buf[..n as usize])
                 } else {
-                    None
+                    String::new()
                 };
                 if let Ok(mut app) = cell.try_borrow_mut() {
-                    if let Some(page_num) = parsed {
-                        app.jump_to_page(page_num - 1);
+                    let target = app.doc.as_ref().and_then(|d| d.find_page_by_input(&raw));
+                    if let Some(page_idx) = target {
+                        app.navigate_to_page(page_idx);
+                    } else {
+                        app.sync_page_edit();
                     }
                     let main_hwnd = app.hwnd;
                     drop(app);
@@ -3911,4 +4681,45 @@ unsafe extern "system" fn find_edit_proc(
         return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_page_selection_ranges() {
+        // Forward selection across pages 1..=3
+        let sel = TextSelection {
+            anchor_page: 1,
+            anchor_char: 10,
+            focus_page: 3,
+            focus_char: 5,
+        };
+        assert_eq!(sel.range_for_page(0, 100), None);
+        assert_eq!(sel.range_for_page(1, 100), Some((10, 99)));
+        assert_eq!(sel.range_for_page(2, 50), Some((0, 49)));
+        assert_eq!(sel.range_for_page(3, 80), Some((0, 5)));
+        assert_eq!(sel.range_for_page(4, 80), None);
+
+        // Reverse drag across pages 3 -> 1
+        let rev = TextSelection {
+            anchor_page: 3,
+            anchor_char: 5,
+            focus_page: 1,
+            focus_char: 10,
+        };
+        assert_eq!(rev.range_for_page(1, 100), Some((10, 99)));
+        assert_eq!(rev.range_for_page(2, 50), Some((0, 49)));
+        assert_eq!(rev.range_for_page(3, 80), Some((0, 5)));
+
+        // Single-page selection
+        let one = TextSelection {
+            anchor_page: 2,
+            anchor_char: 20,
+            focus_page: 2,
+            focus_char: 5,
+        };
+        assert_eq!(one.range_for_page(2, 100), Some((5, 20)));
+    }
 }

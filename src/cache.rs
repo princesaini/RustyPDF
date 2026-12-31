@@ -6,6 +6,8 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 pub const CACHE_BUDGET_MIN_BYTES: usize = 16 * 1024 * 1024;
 pub const CACHE_BUDGET_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const CACHE_BUDGET_BYTES: usize = CACHE_BUDGET_MIN_BYTES;
+/// Compact byte-budget for sidebar page thumbnails (holds ~36 crisp thumbnails).
+pub const THUMB_CACHE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PageCacheKey {
@@ -43,7 +45,7 @@ impl PageBitmapCache {
         Self {
             entries: VecDeque::new(),
             used_bytes: 0,
-            budget_bytes: budget_bytes.clamp(CACHE_BUDGET_MIN_BYTES, CACHE_BUDGET_MAX_BYTES),
+            budget_bytes: budget_bytes.max(512 * 1024).min(CACHE_BUDGET_MAX_BYTES),
             frame_gen: 0,
         }
     }

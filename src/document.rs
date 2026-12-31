@@ -189,6 +189,8 @@ pub struct Document {
     pub path: PathBuf,
     pub title: String,
     pub page_sizes: Vec<(f32, f32)>,
+    /// Populated only when at least one page has a custom label (e.g. "iv", "A-1").
+    page_labels: Vec<String>,
     page_transforms: Vec<Option<PageTransform>>,
     pub bookmarks: Vec<Bookmark>,
     text_cache: VecDeque<CachedTextPage>,
@@ -221,6 +223,7 @@ impl Document {
 
         let title = Self::read_title(api, handle, path);
         let bookmarks = Self::read_bookmarks(api, handle);
+        let page_labels = Self::read_page_labels(api, handle, count);
 
         Ok(Self {
             api,
@@ -231,11 +234,68 @@ impl Document {
             path: path.to_path_buf(),
             title,
             page_sizes,
+            page_labels,
             page_transforms: vec![None; count],
             bookmarks,
             text_cache: VecDeque::with_capacity(MAX_TEXT_CACHE),
             link_cache: VecDeque::with_capacity(MAX_LINK_CACHE),
         })
+    }
+
+    fn read_page_labels(api: &'static PdfiumApi, doc: FPDF_DOCUMENT, count: usize) -> Vec<String> {
+        // Avoid allocating any Vec on normal PDFs that simply number pages 1..N.
+        let mut labels = Vec::new();
+        let mut has_custom = false;
+        for i in 0..count {
+            let lbl = PdfiumApi::read_utf16_string(|buf, len| unsafe {
+                (api.get_page_label)(doc, i as c_int, buf, len)
+            });
+            let trimmed = lbl.trim();
+            let default = (i + 1).to_string();
+            if !trimmed.is_empty() && trimmed != default {
+                if !has_custom {
+                    has_custom = true;
+                    labels = (0..i).map(|k| (k + 1).to_string()).collect();
+                    labels.reserve(count - i);
+                }
+                labels.push(trimmed.to_string());
+            } else if has_custom {
+                labels.push(default);
+            }
+        }
+        labels
+    }
+
+    /// Returns custom printed page label if this PDF defines page labels (e.g. "iv", "A-1").
+    pub fn page_label(&self, index: usize) -> Option<&str> {
+        self.page_labels.get(index).map(|s| s.as_str())
+    }
+
+    /// Display text for a page index: custom label if present, else 1-based page number.
+    pub fn page_display(&self, index: usize) -> String {
+        if let Some(lbl) = self.page_label(index) {
+            lbl.to_string()
+        } else {
+            (index + 1).to_string()
+        }
+    }
+
+    /// Find page index matching a custom page label (case-insensitive) or 1-based number.
+    pub fn find_page_by_input(&self, input: &str) -> Option<usize> {
+        let s = input.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if !self.page_labels.is_empty() {
+            if let Some(idx) = self
+                .page_labels
+                .iter()
+                .position(|lbl| lbl.eq_ignore_ascii_case(s))
+            {
+                return Some(idx);
+            }
+        }
+        s.parse::<usize>().ok().filter(|&p| p >= 1).map(|p| p - 1)
     }
 
     #[inline]
@@ -631,11 +691,13 @@ impl Document {
         rects
     }
 
-    /// Search a single page for `query_utf16` (null-terminated) and return match rects.
+    /// Search a single page for `query_utf16` (null-terminated) with PDFium flags
+    /// (`FPDF_MATCHCASE`, `FPDF_MATCHWHOLEWORD`) and return match rects.
     pub fn search_page(
         &mut self,
         page_index: usize,
         query_utf16: &[u16],
+        flags: c_ulong,
         out: &mut Vec<SearchMatch>,
     ) {
         if query_utf16.len() <= 1 || page_index >= self.page_count() {
@@ -649,7 +711,7 @@ impl Document {
         self.record_transform(page_index, page);
         let tp = unsafe { (api.text_load_page)(page) };
         if !tp.is_null() {
-            let sch = unsafe { (api.text_find_start)(tp, query_utf16.as_ptr(), 0, 0) };
+            let sch = unsafe { (api.text_find_start)(tp, query_utf16.as_ptr(), flags, 0) };
             if !sch.is_null() {
                 while unsafe { (api.text_find_next)(sch) } != 0 {
                     let idx = unsafe { (api.text_get_sch_result_index)(sch) };

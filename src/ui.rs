@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::{
 
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
 pub const SIDEBAR_WIDTH: f32 = 256.0;
-pub const FIND_BAR_W: f32 = 340.0;
+pub const FIND_BAR_W: f32 = 408.0;
 pub const FIND_BAR_H: f32 = 38.0;
 pub const PAGE_GAP: f32 = 16.0;
 pub const PAGE_PAD: f32 = 20.0;
@@ -32,6 +32,8 @@ pub enum ToolBtn {
     Theme,
     Print,
     // Find bar buttons
+    FindCase,
+    FindWhole,
     FindPrev,
     FindNext,
     FindClose,
@@ -276,14 +278,34 @@ pub fn find_bar_rect(win_w: f32, top_offset: f32) -> D2D_RECT_F {
     }
 }
 
-pub fn find_bar_buttons(bar: D2D_RECT_F) -> [ButtonRect; 3] {
+pub fn find_bar_buttons(bar: D2D_RECT_F, case_active: bool, whole_active: bool) -> [ButtonRect; 5] {
     let bh = 26.0;
     let bw = 26.0;
     let by = bar.top + (FIND_BAR_H - bh) * 0.5;
     let close_x = bar.right - 6.0 - bw;
     let next_x = close_x - 2.0 - bw;
     let prev_x = next_x - 2.0 - bw;
+    let whole_x = prev_x - 6.0 - bw;
+    let case_x = whole_x - 2.0 - bw;
     [
+        ButtonRect {
+            id: ToolBtn::FindCase,
+            x: case_x,
+            y: by,
+            w: bw,
+            h: bh,
+            active: case_active,
+            disabled: false,
+        },
+        ButtonRect {
+            id: ToolBtn::FindWhole,
+            x: whole_x,
+            y: by,
+            w: bw,
+            h: bh,
+            active: whole_active,
+            disabled: false,
+        },
         ButtonRect {
             id: ToolBtn::FindPrev,
             x: prev_x,
@@ -656,6 +678,9 @@ pub fn draw_icon(
         ToolBtn::FindClose => {
             line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0);
             line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0);
+        }
+        ToolBtn::FindCase | ToolBtn::FindWhole => {
+            // Rendered as crisp DirectWrite text ("Aa" / "ab") in draw_find_bar.
         }
     }
 }

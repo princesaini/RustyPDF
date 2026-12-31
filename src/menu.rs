@@ -256,6 +256,7 @@ pub const IDM_FIND_NEXT: usize = 1103;
 pub const IDM_FIND_PREV: usize = 1104;
 pub const IDM_SELECT_ALL: usize = 1105;
 pub const IDM_COPY_IMAGE: usize = 1106;
+pub const IDM_COPY_LINK: usize = 1107;
 
 pub const IDM_ZOOM_IN: usize = 1201;
 pub const IDM_ZOOM_OUT: usize = 1202;
@@ -274,6 +275,8 @@ pub const IDM_PREV_PAGE: usize = 1301;
 pub const IDM_NEXT_PAGE: usize = 1302;
 pub const IDM_FIRST_PAGE: usize = 1303;
 pub const IDM_LAST_PAGE: usize = 1304;
+pub const IDM_NAV_BACK: usize = 1305;
+pub const IDM_NAV_FORWARD: usize = 1306;
 
 pub const IDM_SHORTCUTS: usize = 1401;
 pub const IDM_ABOUT: usize = 1402;
@@ -334,6 +337,7 @@ const VIEW_ITEMS: &[MenuItemSpec] = &[
 ];
 
 const CONTEXT_ITEMS: &[MenuItemSpec] = &[
+    MenuItemSpec { id: IDM_COPY_LINK, label: "Copy Link Address", shortcut: "" },
     MenuItemSpec { id: IDM_COPY_IMAGE, label: "Copy Image", shortcut: "" },
     MenuItemSpec { id: IDM_COPY, label: "Copy", shortcut: "Ctrl+C" },
     MenuItemSpec { id: IDM_SELECT_ALL, label: "Select All (Page)", shortcut: "Ctrl+A" },
@@ -348,6 +352,9 @@ const CONTEXT_ITEMS: &[MenuItemSpec] = &[
 ];
 
 const GO_ITEMS: &[MenuItemSpec] = &[
+    MenuItemSpec { id: IDM_NAV_BACK, label: "Back", shortcut: "Alt+←" },
+    MenuItemSpec { id: IDM_NAV_FORWARD, label: "Forward", shortcut: "Alt+→" },
+    SEP,
     MenuItemSpec { id: IDM_PREV_PAGE, label: "Previous Page", shortcut: "Page Up" },
     MenuItemSpec { id: IDM_NEXT_PAGE, label: "Next Page", shortcut: "Page Down" },
     SEP,
@@ -382,6 +389,8 @@ pub struct MenuState {
     pub has_matches: bool,
     pub can_prev: bool,
     pub can_next: bool,
+    pub can_back: bool,
+    pub can_forward: bool,
     pub fit_width: bool,
     pub fit_page: bool,
     pub two_page: bool,
@@ -391,6 +400,7 @@ pub struct MenuState {
     pub fullscreen: bool,
     pub open_with_registered: bool,
     pub has_image: bool,
+    pub has_link: bool,
 }
 
 impl MenuState {
@@ -409,7 +419,10 @@ impl MenuState {
             IDM_ORIGINAL_COLORS => self.dark_mode,
             IDM_COPY => self.has_selection,
             IDM_COPY_IMAGE => self.has_image,
+            IDM_COPY_LINK => self.has_link,
             IDM_FIND_NEXT | IDM_FIND_PREV => self.has_matches,
+            IDM_NAV_BACK => self.has_doc && self.can_back,
+            IDM_NAV_FORWARD => self.has_doc && self.can_forward,
             IDM_PREV_PAGE | IDM_FIRST_PAGE => self.has_doc && self.can_prev,
             IDM_NEXT_PAGE | IDM_LAST_PAGE => self.has_doc && self.can_next,
             _ => self.has_doc,
@@ -697,6 +710,9 @@ pub fn show_context_menu(
 
         for item in CONTEXT_ITEMS {
             if item.id == IDM_COPY_IMAGE && !state.has_image {
+                continue;
+            }
+            if item.id == IDM_COPY_LINK && !state.has_link {
                 continue;
             }
             if item.id == 0 {

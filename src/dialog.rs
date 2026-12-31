@@ -298,7 +298,7 @@ fn run_info_dialog(owner: HWND, title: &str, kind: InfoKind, btn_label: &'static
     let dpi = (unsafe { GetDpiForWindow(owner) }.max(96) as f32) / 96.0;
     let (dw, dh) = match &kind {
         InfoKind::About => (460.0, 368.0),
-        InfoKind::Shortcuts => (440.0, 508.0),
+        InfoKind::Shortcuts => (440.0, 530.0),
         InfoKind::Properties(_) => (480.0, 316.0),
         InfoKind::Message { .. } => (410.0, 178.0),
     };
@@ -592,6 +592,7 @@ unsafe extern "system" fn info_wnd_proc(
                             ("Ctrl+D", "Dark mode"),
                             ("F11", "Fullscreen"),
                             ("Home / End", "First / Last page"),
+                            ("Alt+← / Alt+→", "History Back / Forward"),
                         ];
                         let old = SelectObject(hdc, HGDIOBJ(s.font.0));
                         let row_h = (20.5 * dpi).round() as i32;
