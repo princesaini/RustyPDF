@@ -27,11 +27,12 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CallWindowProcW, CreatePopupMenu, DestroyMenu, EndMenu,
-    GetClassNameW, GetClientRect, GetWindowRect, SetMenuInfo, SetWindowLongPtrW,
-    SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx, CWPSTRUCT, GWLP_WNDPROC, HHOOK,
-    MENUINFO, MF_GRAYED, MF_OWNERDRAW, MF_POPUP, MF_SEPARATOR, MIM_APPLYTOSUBMENUS,
-    MIM_BACKGROUND, MSG, TPM_LEFTALIGN, TPM_TOPALIGN, WH_CALLWNDPROC, WH_MSGFILTER, WM_CREATE,
-    WM_KEYDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCPAINT, WM_PRINT, WM_WINDOWPOSCHANGING, WNDPROC,
+    GetClassNameW, GetClientRect, GetMenuItemCount, GetMenuState, GetWindowRect, SendMessageW,
+    SetMenuInfo, SetWindowLongPtrW, SetWindowsHookExW, TrackPopupMenuEx, UnhookWindowsHookEx,
+    CWPSTRUCT, GWLP_WNDPROC, HHOOK, HMENU, MENUINFO, MF_BYPOSITION, MF_GRAYED, MF_HILITE,
+    MF_OWNERDRAW, MF_POPUP, MF_SEPARATOR, MIM_APPLYTOSUBMENUS, MIM_BACKGROUND, MSG, TPM_LEFTALIGN,
+    TPM_TOPALIGN, WH_CALLWNDPROC, WH_MSGFILTER, WM_CREATE, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_NCPAINT, WM_PRINT, WM_WINDOWPOSCHANGING, WNDPROC,
 };
 
 #[link(name = "kernel32")]
@@ -41,10 +42,12 @@ extern "system" {
 
 const MSGF_MENU: i32 = 2;
 const PRF_NONCLIENT: u32 = 0x0000_0002;
+const MN_GETHMENU: u32 = 0x01E1;
 
 thread_local! {
     static HOOK_OWNER: Cell<isize> = const { Cell::new(0) };
     static HOOK_ACTIVE_IDX: Cell<usize> = const { Cell::new(0) };
+    static HOOK_ACTIVE_HMENU: Cell<isize> = const { Cell::new(0) };
     static HOOK_DPI_SCALE: Cell<f32> = const { Cell::new(1.0) };
     static HOOK_NEXT_IDX: Cell<Option<usize>> = const { Cell::new(None) };
     static HOOK_MENU_BG: Cell<u32> = const { Cell::new(0xFFFFFF) };
@@ -217,16 +220,40 @@ unsafe extern "system" fn menu_msg_filter(code: i32, wparam: WPARAM, lparam: LPA
             }
         } else if msg.message == WM_KEYDOWN && HOOK_NEXT_IDX.get().is_none() {
             let vk = msg.wParam.0 as u32;
+            let active_menu_raw = if is_popup_menu_hwnd(msg.hwnd) {
+                SendMessageW(msg.hwnd, MN_GETHMENU, None, None).0
+            } else {
+                0
+            };
+            let root_menu_raw = HOOK_ACTIVE_HMENU.get();
             if vk == 0x27 {
-                // Right arrow -> next menu
-                HOOK_NEXT_IDX.set(Some((active + 1) % TOP_MENUS.len()));
-                let _ = EndMenu();
-                return LRESULT(1);
+                // Let Win32 open the submenu if the highlighted item is an MF_POPUP entry.
+                let on_submenu_item = if active_menu_raw != 0 {
+                    let hmenu = HMENU(active_menu_raw as *mut _);
+                    let count = GetMenuItemCount(Some(hmenu));
+                    (0..count).any(|i| {
+                        let st = GetMenuState(hmenu, i as u32, MF_BYPOSITION);
+                        st != u32::MAX && (st & MF_HILITE.0) != 0 && (st & MF_POPUP.0) != 0
+                    })
+                } else {
+                    false
+                };
+                if !on_submenu_item {
+                    // Right arrow -> next top-level menu
+                    HOOK_NEXT_IDX.set(Some((active + 1) % TOP_MENUS.len()));
+                    let _ = EndMenu();
+                    return LRESULT(1);
+                }
             } else if vk == 0x25 {
-                // Left arrow -> previous menu
-                HOOK_NEXT_IDX.set(Some((active + TOP_MENUS.len() - 1) % TOP_MENUS.len()));
-                let _ = EndMenu();
-                return LRESULT(1);
+                // Let Win32 close the nested submenu and return to its parent menu.
+                let in_submenu =
+                    active_menu_raw != 0 && root_menu_raw != 0 && active_menu_raw != root_menu_raw;
+                if !in_submenu {
+                    // Left arrow -> previous top-level menu
+                    HOOK_NEXT_IDX.set(Some((active + TOP_MENUS.len() - 1) % TOP_MENUS.len()));
+                    let _ = EndMenu();
+                    return LRESULT(1);
+                }
             }
         }
     }
@@ -655,6 +682,7 @@ pub fn show_popup_menu(
 
         HOOK_OWNER.set(owner.0 as isize);
         HOOK_ACTIVE_IDX.set(index);
+        HOOK_ACTIVE_HMENU.set(popup.0 as isize);
         HOOK_DPI_SCALE.set(dpi_scale);
         HOOK_NEXT_IDX.set(None);
         HOOK_MENU_BG.set(theme.menu_bg_hex);
@@ -680,6 +708,7 @@ pub fn show_popup_menu(
             let _ = UnhookWindowsHookEx(h);
         }
         let next = HOOK_NEXT_IDX.take();
+        HOOK_ACTIVE_HMENU.set(0);
 
         let _ = DestroyMenu(popup);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
@@ -930,5 +959,88 @@ pub fn draw_menu_item(
         }
 
         let _ = SelectObject(hdc, old_font);
+        // Suppress Win32's black native submenu chevron so only our themed arrow shows.
+        if dis.itemData == IDM_RECENT_SUBMENU {
+            let _ = ExcludeClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_test_menu_bar_bounds() {
+        assert_eq!(hit_test_menu_bar(10.0, 10.0), Some(0)); // File
+        assert_eq!(hit_test_menu_bar(60.0, 10.0), Some(1)); // Edit
+        assert_eq!(hit_test_menu_bar(105.0, 10.0), Some(2)); // View
+        assert_eq!(hit_test_menu_bar(2.0, 10.0), None); // Left margin
+        assert_eq!(hit_test_menu_bar(500.0, 10.0), None); // Past Help
+        assert_eq!(hit_test_menu_bar(10.0, -1.0), None); // Above bar
+        assert_eq!(hit_test_menu_bar(10.0, MENU_BAR_HEIGHT + 1.0), None); // Below bar
+    }
+
+    #[test]
+    fn menu_state_enabled_and_checked() {
+        let empty = MenuState {
+            has_doc: false,
+            has_selection: false,
+            has_matches: false,
+            can_prev: false,
+            can_next: false,
+            can_back: false,
+            can_forward: false,
+            fit_width: false,
+            fit_page: false,
+            two_page: false,
+            sidebar_open: false,
+            dark_mode: false,
+            original_colors: false,
+            fullscreen: false,
+            open_with_registered: false,
+            has_image: false,
+            has_link: false,
+        };
+        assert!(empty.is_enabled(IDM_OPEN));
+        assert!(empty.is_enabled(IDM_DARK_MODE));
+        assert!(!empty.is_enabled(IDM_ORIGINAL_COLORS));
+        assert!(!empty.is_enabled(IDM_PRINT));
+        assert!(!empty.is_enabled(IDM_COPY_LINK));
+        assert!(!empty.is_enabled(IDM_NAV_BACK));
+        assert!(!empty.is_checked(IDM_FIT_WIDTH));
+
+        let loaded = MenuState {
+            has_doc: true,
+            has_selection: true,
+            has_matches: true,
+            can_prev: false,
+            can_next: true,
+            can_back: true,
+            can_forward: false,
+            fit_width: true,
+            fit_page: false,
+            two_page: true,
+            sidebar_open: true,
+            dark_mode: true,
+            original_colors: true,
+            fullscreen: false,
+            open_with_registered: true,
+            has_image: true,
+            has_link: true,
+        };
+        assert!(loaded.is_enabled(IDM_PRINT));
+        assert!(loaded.is_enabled(IDM_ORIGINAL_COLORS));
+        assert!(loaded.is_enabled(IDM_COPY));
+        assert!(loaded.is_enabled(IDM_COPY_IMAGE));
+        assert!(loaded.is_enabled(IDM_COPY_LINK));
+        assert!(loaded.is_enabled(IDM_NAV_BACK));
+        assert!(!loaded.is_enabled(IDM_NAV_FORWARD));
+        assert!(!loaded.is_enabled(IDM_PREV_PAGE));
+        assert!(loaded.is_enabled(IDM_NEXT_PAGE));
+        assert!(loaded.is_checked(IDM_FIT_WIDTH));
+        assert!(loaded.is_checked(IDM_TWO_PAGE));
+        assert!(loaded.is_checked(IDM_DARK_MODE));
+        assert!(loaded.is_checked(IDM_ORIGINAL_COLORS));
     }
 }

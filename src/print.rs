@@ -17,12 +17,32 @@ use windows::Win32::UI::Controls::Dialogs::{
     PrintDlgW, PD_ALLPAGES, PD_COLLATE, PD_NOSELECTION, PD_PAGENUMS, PD_RETURNDC,
     PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGEX_FLAGS, PRINTDLGW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowRect,
     IsDialogMessageW, PeekMessageW, RegisterClassW, SetWindowTextW, ShowWindow, TranslateMessage,
     HMENU, MSG, PM_REMOVE, SW_SHOW, WM_COMMAND, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_POPUP,
     WS_SYSMENU, WS_VISIBLE,
 };
+
+struct OwnerDisableGuard(HWND);
+
+impl OwnerDisableGuard {
+    fn acquire(owner: HWND) -> Self {
+        unsafe {
+            let _ = EnableWindow(owner, false);
+        }
+        Self(owner)
+    }
+}
+
+impl Drop for OwnerDisableGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = EnableWindow(self.0, true);
+        }
+    }
+}
 
 thread_local! {
     static PRINT_ABORTED: Cell<bool> = const { Cell::new(false) };
@@ -226,6 +246,8 @@ pub fn print_document(
     };
 
     PRINT_ABORTED.set(false);
+    // Keep the owner window disabled for the entire print job (RAII guard restores it on any exit).
+    let _owner_guard = OwnerDisableGuard::acquire(owner);
     let (prog_dlg, prog_lbl) = create_progress_window(owner);
 
     let api = doc.api();
@@ -369,6 +391,9 @@ pub fn print_document(
                     (api.close_page)(page);
                 }
 
+                if PRINT_ABORTED.get() {
+                    break;
+                }
                 if EndPage(pd.hDC) <= 0 {
                     print_err = Some(format!("Failed while finishing page {}.", page_idx + 1));
                     break;
